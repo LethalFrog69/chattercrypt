@@ -5,7 +5,9 @@
 #include <RadioLib.h>
 #include <ChaChaPoly.h>
 #include <unordered_map>
+#include <string>
 #include "AppEvents.h"
+#include "AppSettings.h"
 #include "BoardPins.h"
 #include "../Security/ChatterCrypto.h"
 #include "../Security/PeerKeyStore.h"
@@ -41,7 +43,8 @@ static uint8_t           gMyIdPriv[32]{};
 static uint8_t           gMyIdPub[32]{};
 
 // RAM cache of active peers so we only write to NVS at epoch/stride boundaries
-static std::unordered_map<uint64_t, PeerRecord> gPeerCache;
+static std::unordered_map<uint64_t, PeerRecord>  gPeerCache;
+static std::unordered_map<uint64_t, std::string> gDiscoveredNames;
 static uint32_t gDiscoveryWindowUntilMs = 0;
 static uint32_t gLastSigVerifyMs        = 0;
 static constexpr uint32_t BEACON_INTERVAL_MIN_MS    = 4500;
@@ -152,11 +155,9 @@ static bool transmitRaw(const uint8_t* data, size_t len) {
 }
 
 static void sendDiscoveryBeacon() {
-    char nick[16];
-    snprintf(nick, sizeof(nick), "Chatter-%04X",
-             static_cast<unsigned int>((ESP.getEfuseMac() >> 32) & 0xFFFF));
+    AppSettingsData cfg = AppSettings::get();
     DiscoveryBeacon::BeaconPacket pkt{};
-    DiscoveryBeacon::buildSigned(ESP.getEfuseMac(), nick,
+    DiscoveryBeacon::buildSigned(ESP.getEfuseMac(), cfg.deviceName,
                                  gMyIdPriv, gMyIdPub, pkt);
     transmitRaw(reinterpret_cast<const uint8_t*>(&pkt), sizeof(pkt));
     gNextBeaconMs = millis() + BEACON_INTERVAL_MIN_MS + (esp_random() % BEACON_INTERVAL_JITTER_MS);
@@ -420,6 +421,11 @@ static void handleIncomingLora() {
             return;
         }
         if (pkt.senderUid != ESP.getEfuseMac()) {
+            gDiscoveredNames[pkt.senderUid] = pkt.nickname;
+            PeerRecord pairedRec{};
+            if (getCachedPeer(pkt.senderUid, pairedRec)) {
+                gKeyStore.savePeerName(pkt.senderUid, pkt.nickname);
+            }
             UiEvent evt{};
             evt.type    = UiEventType::PEER_DISCOVERED;
             evt.peerUid = pkt.senderUid;
@@ -445,6 +451,7 @@ static void handleIncomingLora() {
             gLastSigVerifyMs = now;
         }
 
+        gPairing.setTimeoutMs(static_cast<uint32_t>(AppSettings::get().sasTimeoutSec) * 1000UL);
         gPairing.onPacketReceived(buf, len);
         return;
     }
@@ -687,6 +694,10 @@ static void radioCryptoTask(void* /*param*/) {
                                     if (gKeyStore.loadPeer(peerUid, fresh)) {
                                         gPeerCache[peerUid] = fresh;
                                     }
+                                    auto nmIt = gDiscoveredNames.find(peerUid);
+                                    if (nmIt != gDiscoveredNames.end() && !nmIt->second.empty()) {
+                                        gKeyStore.savePeerName(peerUid, nmIt->second.c_str());
+                                    }
                                     gDiscoveryWindowUntilMs = 0;
                                 }
                                 UiEvent evt{};
@@ -702,6 +713,7 @@ static void radioCryptoTask(void* /*param*/) {
                             UiEvent pEvt{};
                             pEvt.type    = UiEventType::PEER_DISCOVERED;
                             pEvt.peerUid = uid;
+                            gKeyStore.loadPeerName(uid, pEvt.nickname, sizeof(pEvt.nickname));
                             pEvt.success = true; // Already paired & verified
                             xQueueSend(gUiQueue, &pEvt, pdMS_TO_TICKS(50));
                         }
@@ -716,7 +728,8 @@ static void radioCryptoTask(void* /*param*/) {
 
                 case RadioCmdType::SET_DISCOVERY_WINDOW: {
                     if (!gKeyStore.isUnlocked()) break;
-                    uint32_t dur = (cmd.durationMs > 0) ? cmd.durationMs : DEFAULT_PAIR_WINDOW_MS;
+                    const uint32_t defaultMs = static_cast<uint32_t>(AppSettings::get().pairWindowSec) * 1000UL;
+                    uint32_t dur = (cmd.durationMs > 0) ? cmd.durationMs : defaultMs;
                     gDiscoveryWindowUntilMs = millis() + dur;
                     gNextBeaconMs           = 0;
                     wasDiscoveryOpen        = true;
@@ -730,8 +743,9 @@ static void radioCryptoTask(void* /*param*/) {
 
                 case RadioCmdType::SEND_BEACON: {
                     if (!gKeyStore.isUnlocked()) break;
-                    // Automatically open the 60s discovery/pairing window when broadcasting
-                    gDiscoveryWindowUntilMs = millis() + DEFAULT_PAIR_WINDOW_MS;
+                    // Automatically open configured discovery/pairing window when broadcasting
+                    const uint32_t winMs = static_cast<uint32_t>(AppSettings::get().pairWindowSec) * 1000UL;
+                    gDiscoveryWindowUntilMs = millis() + winMs;
                     wasDiscoveryOpen = true;
 
                     UiEvent dEvt{};
@@ -745,8 +759,10 @@ static void radioCryptoTask(void* /*param*/) {
 
                 case RadioCmdType::START_PAIRING:
                     if (!gKeyStore.isUnlocked()) break;
-                    gDiscoveryWindowUntilMs = millis() + DEFAULT_PAIR_WINDOW_MS;
+                    gDiscoveryWindowUntilMs = millis() +
+                        static_cast<uint32_t>(AppSettings::get().pairWindowSec) * 1000UL;
                     wasDiscoveryOpen = true;
+                    gPairing.setTimeoutMs(static_cast<uint32_t>(AppSettings::get().sasTimeoutSec) * 1000UL);
                     gPairing.startPairing(cmd.peerUid);
                     break;
 

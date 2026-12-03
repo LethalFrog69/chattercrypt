@@ -83,6 +83,9 @@ public:
         digitalWrite(BoardPins::KEY_LOAD, HIGH);
         digitalWrite(BoardPins::KEY_CLK,  LOW);
 
+        pinMode(BoardPins::PIEZO_PIN, OUTPUT);
+        digitalWrite(BoardPins::PIEZO_PIN, LOW);
+
         lv_init();
         static lv_disp_draw_buf_t drawBuf;
         static lv_color_t buf1[160 * 20];
@@ -112,6 +115,27 @@ public:
             digitalWrite(BoardPins::TFT_BL, BoardPins::TFT_BL_ACTIVE_LOW ? HIGH : LOW);
             tft.sleep();
         }
+    }
+
+    static void playToneBurst(uint32_t freqHz, uint32_t durMs) {
+        ledcSetup(0, 2000, 8);
+        ledcAttachPin(BoardPins::PIEZO_PIN, 0);
+        ledcWriteTone(0, freqHz);
+        vTaskDelay(pdMS_TO_TICKS(durMs));
+        ledcWriteTone(0, 0);
+        ledcDetachPin(BoardPins::PIEZO_PIN);
+        pinMode(BoardPins::PIEZO_PIN, OUTPUT);
+        digitalWrite(BoardPins::PIEZO_PIN, LOW);
+    }
+
+    static void playMessageBeep() {
+        playToneBurst(1760, 55);
+        vTaskDelay(pdMS_TO_TICKS(20));
+        playToneBurst(2349, 75);
+    }
+
+    static void playConfirmChirp() {
+        playToneBurst(2093, 45);
     }
 
     static uint16_t readRawButtons() {

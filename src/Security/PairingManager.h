@@ -138,9 +138,15 @@ public:
         }
     }
 
+    void setTimeoutMs(uint32_t ms) {
+        if (ms < 15000) ms = 15000;
+        if (ms > 300000) ms = 300000;
+        _timeoutMs = ms;
+    }
+
     void update() {
         if (_state == State::IDLE || _state == State::PAIRED || _state == State::FAILED) return;
-        if (millis() - _lastEventMs > TIMEOUT_MS) {
+        if (millis() - _lastEventMs > _timeoutMs) {
             sendAbort();
             fail();
         }
@@ -177,6 +183,7 @@ private:
     bool     _localConfirmed = false;
     bool     _peerConfirmed  = false;
     uint32_t _lastEventMs    = 0;
+    uint32_t _timeoutMs      = TIMEOUT_MS;
 
     uint8_t  _myIdPriv[32]{};
     uint8_t  _myIdPub[32]{};

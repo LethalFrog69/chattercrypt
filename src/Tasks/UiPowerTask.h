@@ -5,6 +5,7 @@
 #include <esp_adc_cal.h>
 #include <soc/efuse_reg.h>
 #include "AppEvents.h"
+#include "AppSettings.h"
 #include "BoardPins.h"
 #include "PowerCryptoGuards.h"
 #include "../Hardware/DisplayAndKeypad.h"
@@ -94,7 +95,39 @@ static void handleSerialLine(const char* rawLine) {
     if (line.length() == 0) return;
 
     if (line.equalsIgnoreCase("help")) {
-        Serial.println("[CLI] Commands: help | pin <digits> | beacon | peers | pair [4hex] | sas yes|no | send <text>");
+        Serial.println("[CLI] Commands: help | pin <digits> | beacon | peers | pair [4hex] | sas yes|no | send <text> | settings | name <text> | beep on|off");
+        return;
+    }
+
+    if (line.equalsIgnoreCase("settings")) {
+        AppSettingsData cfg = AppSettings::get();
+        Serial.printf("[CLI] Settings: name=%s sleep=%us pair=%us sas=%us beep=%s\n",
+                      cfg.deviceName,
+                      static_cast<unsigned int>(cfg.screenSleepSec),
+                      static_cast<unsigned int>(cfg.pairWindowSec),
+                      static_cast<unsigned int>(cfg.sasTimeoutSec),
+                      cfg.msgBeep ? "ON" : "OFF");
+        return;
+    }
+
+    if (line.startsWith("name ")) {
+        AppSettingsData cfg = AppSettings::get();
+        String nm = line.substring(5);
+        nm.trim();
+        strncpy(cfg.deviceName, nm.c_str(), sizeof(cfg.deviceName) - 1);
+        cfg.deviceName[sizeof(cfg.deviceName) - 1] = '\0';
+        AppSettings::save(cfg);
+        AppSettingsData saved = AppSettings::get();
+        Serial.printf("[CLI] Name set to: %s\n", saved.deviceName);
+        return;
+    }
+
+    if (line.equalsIgnoreCase("beep on") || line.equalsIgnoreCase("beep off")) {
+        AppSettingsData cfg = AppSettings::get();
+        cfg.msgBeep = line.equalsIgnoreCase("beep on");
+        AppSettings::save(cfg);
+        if (cfg.msgBeep) DisplayAndKeypad::playConfirmChirp();
+        Serial.printf("[CLI] Msg beep %s\n", cfg.msgBeep ? "ON" : "OFF");
         return;
     }
 
@@ -247,6 +280,9 @@ static void uiPowerTask(void* /*param*/) {
                                   static_cast<unsigned int>(shortUid16(evt.peerUid)),
                                   static_cast<int>(evt.len),
                                   reinterpret_cast<const char*>(evt.payload));
+                    if (AppSettings::get().msgBeep) {
+                        DisplayAndKeypad::playMessageBeep();
+                    }
                     ChatterAppUI::onIncomingMessage(evt.peerUid, evt.payload, evt.len);
                     break;
 
@@ -270,7 +306,12 @@ static void uiPowerTask(void* /*param*/) {
                     break;
 
                 case UiEventType::DISCOVERY_STATE:
-                    Serial.printf("[CLI] DISCOVERY %s\n", evt.success ? "OPEN (60s)" : "CLOSED");
+                    if (evt.success) {
+                        Serial.printf("[CLI] DISCOVERY OPEN (%us)\n",
+                                      static_cast<unsigned int>(AppSettings::get().pairWindowSec));
+                    } else {
+                        Serial.println("[CLI] DISCOVERY CLOSED");
+                    }
                     ChatterAppUI::onDiscoveryState(evt.success);
                     break;
 
@@ -322,8 +363,9 @@ static void uiPowerTask(void* /*param*/) {
             lastBatteryMs = now;
         }
 
-        // 4. Auto-sleep backlight & ST7735 panel after 15 s idle
-        if (displayAwake && (now - lastActivityMs >= SCREEN_SLEEP_MS)) {
+        // 4. Auto-sleep backlight & ST7735 panel after configured idle timeout
+        const uint32_t sleepMs = static_cast<uint32_t>(AppSettings::get().screenSleepSec) * 1000UL;
+        if (displayAwake && sleepMs > 0 && (now - lastActivityMs >= sleepMs)) {
             DisplayAndKeypad::setDisplayPower(false);
             displayAwake = false;
         }

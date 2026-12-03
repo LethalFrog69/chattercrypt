@@ -6,6 +6,7 @@
 #include <vector>
 #include <string>
 #include "AppEvents.h"
+#include "AppSettings.h"
 #include "../Hardware/DisplayAndKeypad.h"
 #include "../Hardware/T9Keypad.h"
 #include "../Storage/EncryptedChatStore.h"
@@ -22,28 +23,32 @@ public:
     static void init(uint64_t myUid) {
         _myUid = myUid;
 
-        _scrPin   = lv_obj_create(nullptr);
-        _scrHome  = lv_obj_create(nullptr);
-        _scrPeers = lv_obj_create(nullptr);
-        _scrChat  = lv_obj_create(nullptr);
-        _scrRange = lv_obj_create(nullptr);
+        _scrPin      = lv_obj_create(nullptr);
+        _scrHome     = lv_obj_create(nullptr);
+        _scrPeers    = lv_obj_create(nullptr);
+        _scrChat     = lv_obj_create(nullptr);
+        _scrRange    = lv_obj_create(nullptr);
+        _scrSettings = lv_obj_create(nullptr);
         styleScreen(_scrPin);
         styleScreen(_scrHome);
         styleScreen(_scrPeers);
         styleScreen(_scrChat);
         styleScreen(_scrRange);
+        styleScreen(_scrSettings);
 
-        _grpPin   = lv_group_create();
-        _grpHome  = lv_group_create();
-        _grpPeers = lv_group_create();
-        _grpChat  = lv_group_create();
-        _grpRange = lv_group_create();
+        _grpPin      = lv_group_create();
+        _grpHome     = lv_group_create();
+        _grpPeers    = lv_group_create();
+        _grpChat     = lv_group_create();
+        _grpRange    = lv_group_create();
+        _grpSettings = lv_group_create();
 
         buildPinScreen();
         buildHomeScreen();
         buildPeersScreen();
         buildChatScreen();
         buildRangeScreen();
+        buildSettingsScreen();
         showPinScreen();
     }
 
@@ -53,6 +58,9 @@ public:
         }
         if (lv_scr_act() == _scrChat && lv_group_get_focused(_grpChat) == _taComposer) {
             return _taComposer;
+        }
+        if (lv_scr_act() == _scrSettings && lv_group_get_focused(_grpSettings) == _taDevName) {
+            return _taDevName;
         }
         return nullptr;
     }
@@ -94,12 +102,20 @@ public:
         };
         updatePill(_rfPill, _lblRfPill);
         updatePill(_peersRfPill, _lblPeersRfPill);
-        setStatusToast(active ? "Pair Window: 60s" : "Pair Window Closed",
-                       active ? COL_AMBER : COL_MUTED);
+        if (active) {
+            char msg[32];
+            snprintf(msg, sizeof(msg), "Pair Window: %us",
+                     static_cast<unsigned int>(AppSettings::get().pairWindowSec));
+            setStatusToast(msg, COL_AMBER);
+        } else {
+            setStatusToast("Pair Window Closed", COL_MUTED);
+        }
     }
 
     static void updateT9Indicator() {
-        if (_lblT9Mode) lv_label_set_text(_lblT9Mode, T9Keypad::modeLabel());
+        const char* lbl = T9Keypad::modeLabel();
+        if (_lblT9Mode)    lv_label_set_text(_lblT9Mode, lbl);
+        if (_lblSetT9Mode) lv_label_set_text(_lblSetT9Mode, lbl);
     }
 
     static void updateBattery(int percent) {
@@ -337,10 +353,12 @@ private:
     static inline lv_obj_t*   _scrPeers        = nullptr;
     static inline lv_obj_t*   _scrChat         = nullptr;
     static inline lv_obj_t*   _scrRange        = nullptr;
+    static inline lv_obj_t*   _scrSettings     = nullptr;
     static inline lv_group_t* _grpHome         = nullptr;
     static inline lv_group_t* _grpPeers        = nullptr;
     static inline lv_group_t* _grpChat         = nullptr;
     static inline lv_group_t* _grpRange        = nullptr;
+    static inline lv_group_t* _grpSettings     = nullptr;
 
     static inline lv_obj_t*   _rfPill          = nullptr;
     static inline lv_obj_t*   _lblRfPill       = nullptr;
@@ -349,7 +367,17 @@ private:
     static inline lv_obj_t*   _lblStatus       = nullptr;
     static inline lv_obj_t*   _btnMenuMsgs     = nullptr;
     static inline lv_obj_t*   _btnMenuRange    = nullptr;
+    static inline lv_obj_t*   _btnMenuSettings = nullptr;
     static inline lv_obj_t*   _lblMenuMsgsSub  = nullptr;
+
+    static inline lv_obj_t*   _settingsList    = nullptr;
+    static inline lv_obj_t*   _taDevName       = nullptr;
+    static inline lv_obj_t*   _lblSetT9Mode    = nullptr;
+    static inline lv_obj_t*   _lblSetSleepVal  = nullptr;
+    static inline lv_obj_t*   _lblSetPairVal   = nullptr;
+    static inline lv_obj_t*   _lblSetSasVal    = nullptr;
+    static inline lv_obj_t*   _lblSetBeepVal   = nullptr;
+    static inline lv_obj_t*   _lblSetStatus    = nullptr;
 
     static inline lv_obj_t*   _peersRfPill     = nullptr;
     static inline lv_obj_t*   _lblPeersRfPill  = nullptr;
@@ -642,7 +670,7 @@ private:
                                   lv_color_t focusBg, lv_color_t accent,
                                   lv_color_t icoBgCol, lv_obj_t** outSubLbl) {
         lv_obj_t* btn = lv_btn_create(parent);
-        lv_obj_set_size(btn, 148, 37);
+        lv_obj_set_size(btn, 148, 28);
         lv_obj_clear_flag(btn, LV_OBJ_FLAG_SCROLLABLE);
         clearFocusHalo(btn);
         lv_obj_set_style_pad_all(btn, 0, 0);
@@ -658,15 +686,15 @@ private:
         lv_obj_set_style_border_width(btn, 1, LV_STATE_FOCUS_KEY);
 
         lv_obj_t* icoBg = makeBox(btn);
-        lv_obj_set_size(icoBg, 24, 24);
-        lv_obj_align(icoBg, LV_ALIGN_LEFT_MID, 6, 0);
+        lv_obj_set_size(icoBg, 20, 20);
+        lv_obj_align(icoBg, LV_ALIGN_LEFT_MID, 5, 0);
         lv_obj_clear_flag(icoBg, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_set_style_radius(icoBg, LV_RADIUS_CIRCLE, 0);
         lv_obj_set_style_bg_color(icoBg, icoBgCol, 0);
 
         lv_obj_t* ico = lv_label_create(icoBg);
         lv_label_set_text(ico, symbol);
-        lv_obj_set_style_text_font(ico, &lv_font_montserrat_12, 0);
+        lv_obj_set_style_text_font(ico, &lv_font_montserrat_10, 0);
         lv_obj_set_style_text_color(ico, accent, 0);
         lv_obj_center(ico);
 
@@ -674,13 +702,13 @@ private:
         lv_label_set_text(lblTitle, title);
         lv_obj_set_style_text_font(lblTitle, &lv_font_montserrat_12, 0);
         lv_obj_set_style_text_color(lblTitle, COL_TEXT, 0);
-        lv_obj_set_pos(lblTitle, 35, 5);
+        lv_obj_set_pos(lblTitle, 31, 2);
 
         lv_obj_t* lblSub = lv_label_create(btn);
         lv_label_set_text(lblSub, subtitle);
         lv_obj_set_style_text_font(lblSub, &lv_font_montserrat_10, 0);
         lv_obj_set_style_text_color(lblSub, COL_MUTED, 0);
-        lv_obj_set_pos(lblSub, 35, 20);
+        lv_obj_set_pos(lblSub, 31, 15);
         if (outSubLbl) *outSubLbl = lblSub;
 
         lv_obj_t* chev = lv_label_create(btn);
@@ -775,8 +803,9 @@ private:
         lv_obj_align(menu, LV_ALIGN_TOP_MID, 0, 20);
         lv_obj_set_flex_flow(menu, LV_FLEX_FLOW_COLUMN);
         lv_obj_set_style_bg_color(menu, COL_BG, 0);
-        lv_obj_set_style_pad_all(menu, 6, 0);
-        lv_obj_set_style_pad_row(menu, 6, 0);
+        lv_obj_set_style_pad_ver(menu, 2, 0);
+        lv_obj_set_style_pad_hor(menu, 6, 0);
+        lv_obj_set_style_pad_row(menu, 2, 0);
         styleThinScrollbar(menu);
 
         _btnMenuMsgs = makeMenuItem(
@@ -791,8 +820,15 @@ private:
         lv_obj_add_event_cb(_btnMenuRange, [](lv_event_t*) { openRangeTest(); },
                             LV_EVENT_CLICKED, nullptr);
 
+        _btnMenuSettings = makeMenuItem(
+            menu, LV_SYMBOL_SETTINGS, "Settings", "General",
+            lv_color_hex(0x2D2212), COL_AMBER, lv_color_hex(0x451A03), nullptr);
+        lv_obj_add_event_cb(_btnMenuSettings, [](lv_event_t*) { showSettings(); },
+                            LV_EVENT_CLICKED, nullptr);
+
         lv_group_add_obj(_grpHome, _btnMenuMsgs);
         lv_group_add_obj(_grpHome, _btnMenuRange);
+        lv_group_add_obj(_grpHome, _btnMenuSettings);
 
         // Bottom toast/nav bar (160x16)
         lv_obj_t* foot = makeBox(_scrHome);
@@ -925,7 +961,10 @@ private:
         lv_obj_set_style_border_color(scanCard, COL_CYAN, LV_STATE_FOCUS_KEY);
         lv_obj_set_style_border_width(scanCard, 1, LV_STATE_FOCUS_KEY);
         lv_obj_add_event_cb(scanCard, [](lv_event_t*) {
-            setStatusToast("Beacon sent (60s)", COL_AMBER);
+            char msg[32];
+            snprintf(msg, sizeof(msg), "Beacon sent (%us)",
+                     static_cast<unsigned int>(AppSettings::get().pairWindowSec));
+            setStatusToast(msg, COL_AMBER);
             RadioCmd cmd{};
             cmd.type = RadioCmdType::SEND_BEACON;
             xQueueSend(gRadioQueue, &cmd, pdMS_TO_TICKS(50));
@@ -1630,5 +1669,292 @@ private:
         cmd.rangeMode = RangeTestMode::OFF;
         xQueueSend(gRadioQueue, &cmd, pdMS_TO_TICKS(50));
         showHome();
+    }
+
+    static void setSettingsToast(const char* msg, lv_color_t col) {
+        if (_lblSetStatus) {
+            lv_obj_set_style_text_color(_lblSetStatus, col, 0);
+            lv_label_set_text(_lblSetStatus, msg);
+        }
+    }
+
+    static void refreshSettingsLabels() {
+        AppSettingsData cfg = AppSettings::get();
+        if (_lblSetSleepVal) {
+            char buf[12];
+            AppSettings::formatSleepLabel(cfg.screenSleepSec, buf, sizeof(buf));
+            lv_label_set_text(_lblSetSleepVal, buf);
+        }
+        if (_lblSetPairVal) {
+            lv_label_set_text_fmt(_lblSetPairVal, "%us", static_cast<unsigned int>(cfg.pairWindowSec));
+        }
+        if (_lblSetSasVal) {
+            lv_label_set_text_fmt(_lblSetSasVal, "%us", static_cast<unsigned int>(cfg.sasTimeoutSec));
+        }
+        if (_lblSetBeepVal) {
+            lv_label_set_text(_lblSetBeepVal, cfg.msgBeep ? "ON" : "OFF");
+            lv_obj_set_style_text_color(_lblSetBeepVal, cfg.msgBeep ? COL_EMERALD : COL_MUTED, 0);
+        }
+    }
+
+    static void saveDeviceName(bool showToast) {
+        if (!_taDevName) return;
+        const char* raw = lv_textarea_get_text(_taDevName);
+        AppSettingsData cfg = AppSettings::get();
+        if (strcmp(cfg.deviceName, raw ? raw : "") == 0) return;
+
+        memset(cfg.deviceName, 0, sizeof(cfg.deviceName));
+        if (raw) strncpy(cfg.deviceName, raw, sizeof(cfg.deviceName) - 1);
+        AppSettings::save(cfg);
+
+        AppSettingsData saved = AppSettings::get();
+        if (strcmp(lv_textarea_get_text(_taDevName), saved.deviceName) != 0) {
+            lv_textarea_set_text(_taDevName, saved.deviceName);
+        }
+        if (showToast) {
+            setSettingsToast("Name saved", COL_EMERALD);
+        }
+    }
+
+    static void closeSettings() {
+        saveDeviceName(false);
+        showHome();
+    }
+
+    static void handleSettingsEscKey(lv_event_t* e) {
+        if (lv_event_get_key(e) == LV_KEY_ESC) {
+            closeSettings();
+        }
+    }
+
+    static lv_obj_t* makeSettingToggleRow(lv_obj_t* parent, const char* title,
+                                          lv_obj_t** outValLbl) {
+        lv_obj_t* btn = lv_btn_create(parent);
+        lv_obj_set_size(btn, 152, 22);
+        lv_obj_clear_flag(btn, LV_OBJ_FLAG_SCROLLABLE);
+        clearFocusHalo(btn);
+        lv_obj_set_style_pad_all(btn, 0, 0);
+        lv_obj_set_style_radius(btn, 5, 0);
+        lv_obj_set_style_bg_color(btn, COL_CARD, 0);
+        lv_obj_set_style_bg_color(btn, COL_CARD_FOCUS, LV_STATE_FOCUSED);
+        lv_obj_set_style_bg_color(btn, COL_CARD_FOCUS, LV_STATE_FOCUS_KEY);
+        lv_obj_set_style_border_color(btn, COL_BORDER, 0);
+        lv_obj_set_style_border_width(btn, 1, 0);
+        lv_obj_set_style_border_color(btn, COL_AMBER, LV_STATE_FOCUSED);
+        lv_obj_set_style_border_width(btn, 1, LV_STATE_FOCUSED);
+        lv_obj_set_style_border_color(btn, COL_AMBER, LV_STATE_FOCUS_KEY);
+        lv_obj_set_style_border_width(btn, 1, LV_STATE_FOCUS_KEY);
+        lv_obj_add_event_cb(btn, handleSettingsEscKey, LV_EVENT_KEY, nullptr);
+
+        lv_obj_t* lblTitle = lv_label_create(btn);
+        lv_label_set_text(lblTitle, title);
+        lv_obj_set_style_text_font(lblTitle, &lv_font_montserrat_10, 0);
+        lv_obj_set_style_text_color(lblTitle, COL_TEXT, 0);
+        lv_obj_align(lblTitle, LV_ALIGN_LEFT_MID, 6, 0);
+
+        lv_obj_t* lblVal = lv_label_create(btn);
+        lv_label_set_text(lblVal, "--");
+        lv_obj_set_style_text_font(lblVal, &lv_font_montserrat_10, 0);
+        lv_obj_set_style_text_color(lblVal, COL_CYAN, 0);
+        lv_obj_align(lblVal, LV_ALIGN_RIGHT_MID, -6, 0);
+        if (outValLbl) *outValLbl = lblVal;
+        return btn;
+    }
+
+    static void buildSettingsScreen() {
+        // Top header bar (160x20)
+        lv_obj_t* bar = makeBox(_scrSettings);
+        lv_obj_set_size(bar, 160, 20);
+        lv_obj_align(bar, LV_ALIGN_TOP_MID, 0, 0);
+        lv_obj_set_style_bg_color(bar, COL_SURFACE, 0);
+        lv_obj_set_style_border_color(bar, COL_BORDER, 0);
+        lv_obj_set_style_border_width(bar, 1, 0);
+        lv_obj_set_style_border_side(bar, LV_BORDER_SIDE_BOTTOM, 0);
+
+        lv_obj_t* btnBack = lv_btn_create(bar);
+        lv_obj_set_size(btnBack, 22, 16);
+        lv_obj_align(btnBack, LV_ALIGN_LEFT_MID, 3, 0);
+        clearFocusHalo(btnBack);
+        lv_obj_set_style_pad_all(btnBack, 0, 0);
+        lv_obj_set_style_radius(btnBack, 4, 0);
+        lv_obj_set_style_bg_color(btnBack, lv_color_hex(0x1E293B), 0);
+        lv_obj_set_style_bg_color(btnBack, lv_color_hex(0x243B55), LV_STATE_FOCUSED);
+        lv_obj_set_style_bg_color(btnBack, lv_color_hex(0x243B55), LV_STATE_FOCUS_KEY);
+        lv_obj_set_style_border_color(btnBack, lv_color_hex(0x334155), 0);
+        lv_obj_set_style_border_width(btnBack, 1, 0);
+        lv_obj_set_style_border_color(btnBack, COL_AMBER, LV_STATE_FOCUSED);
+        lv_obj_set_style_border_width(btnBack, 1, LV_STATE_FOCUSED);
+        lv_obj_set_style_border_color(btnBack, COL_AMBER, LV_STATE_FOCUS_KEY);
+        lv_obj_set_style_border_width(btnBack, 1, LV_STATE_FOCUS_KEY);
+        lv_obj_add_event_cb(btnBack, [](lv_event_t*) { closeSettings(); }, LV_EVENT_CLICKED, nullptr);
+        lv_obj_add_event_cb(btnBack, handleSettingsEscKey, LV_EVENT_KEY, nullptr);
+
+        lv_obj_t* lblBack = lv_label_create(btnBack);
+        lv_label_set_text(lblBack, LV_SYMBOL_LEFT);
+        lv_obj_set_style_text_font(lblBack, &lv_font_montserrat_10, 0);
+        lv_obj_set_style_text_color(lblBack, COL_TEXT, 0);
+        lv_obj_center(lblBack);
+
+        lv_obj_t* title = lv_label_create(bar);
+        lv_label_set_text(title, "SETTINGS");
+        lv_obj_set_style_text_font(title, &lv_font_montserrat_12, 0);
+        lv_obj_set_style_text_color(title, COL_TEXT, 0);
+        lv_obj_align(title, LV_ALIGN_LEFT_MID, 29, 0);
+
+        lv_obj_t* t9Pill = makeBox(bar);
+        lv_obj_set_size(t9Pill, 28, 14);
+        lv_obj_align(t9Pill, LV_ALIGN_RIGHT_MID, -3, 0);
+        lv_obj_set_style_bg_color(t9Pill, lv_color_hex(0x1E293B), 0);
+        lv_obj_set_style_border_color(t9Pill, COL_AMBER, 0);
+        lv_obj_set_style_border_width(t9Pill, 1, 0);
+        lv_obj_set_style_radius(t9Pill, 4, 0);
+
+        _lblSetT9Mode = lv_label_create(t9Pill);
+        lv_label_set_text(_lblSetT9Mode, T9Keypad::modeLabel());
+        lv_obj_set_style_text_font(_lblSetT9Mode, &lv_font_montserrat_10, 0);
+        lv_obj_set_style_text_color(_lblSetT9Mode, COL_AMBER, 0);
+        lv_obj_center(_lblSetT9Mode);
+
+        // Scrollable settings list (160x92, y=20..112)
+        _settingsList = makeBox(_scrSettings);
+        lv_obj_add_flag(_settingsList, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_size(_settingsList, 160, 92);
+        lv_obj_align(_settingsList, LV_ALIGN_TOP_MID, 0, 20);
+        lv_obj_set_flex_flow(_settingsList, LV_FLEX_FLOW_COLUMN);
+        lv_obj_set_style_bg_color(_settingsList, COL_BG, 0);
+        lv_obj_set_style_pad_all(_settingsList, 4, 0);
+        lv_obj_set_style_pad_row(_settingsList, 4, 0);
+        styleThinScrollbar(_settingsList);
+
+        // Device Name Card (152x38)
+        lv_obj_t* nameCard = makeBox(_settingsList);
+        lv_obj_set_size(nameCard, 152, 38);
+        lv_obj_set_style_bg_color(nameCard, COL_CARD, 0);
+        lv_obj_set_style_border_color(nameCard, COL_BORDER, 0);
+        lv_obj_set_style_border_width(nameCard, 1, 0);
+        lv_obj_set_style_radius(nameCard, 5, 0);
+
+        lv_obj_t* lblNameHdr = lv_label_create(nameCard);
+        lv_label_set_text(lblNameHdr, "My Peer Name");
+        lv_obj_set_style_text_font(lblNameHdr, &lv_font_montserrat_10, 0);
+        lv_obj_set_style_text_color(lblNameHdr, COL_MUTED, 0);
+        lv_obj_set_pos(lblNameHdr, 5, 2);
+
+        _taDevName = lv_textarea_create(nameCard);
+        lv_textarea_set_one_line(_taDevName, true);
+        lv_obj_set_size(_taDevName, 142, 20);
+        lv_obj_align(_taDevName, LV_ALIGN_BOTTOM_MID, 0, -2);
+        lv_textarea_set_max_length(_taDevName, 15);
+        lv_textarea_set_placeholder_text(_taDevName, "Peer name...");
+        lv_obj_add_flag(_taDevName, LV_OBJ_FLAG_SCROLL_ON_FOCUS);
+        clearFocusHalo(_taDevName);
+        lv_obj_set_style_pad_top(_taDevName, 2, 0);
+        lv_obj_set_style_pad_bottom(_taDevName, 2, 0);
+        lv_obj_set_style_pad_left(_taDevName, 5, 0);
+        lv_obj_set_style_pad_right(_taDevName, 5, 0);
+        lv_obj_set_style_bg_color(_taDevName, COL_BG, 0);
+        lv_obj_set_style_bg_color(_taDevName, COL_CARD_FOCUS, LV_STATE_FOCUSED);
+        lv_obj_set_style_bg_color(_taDevName, COL_CARD_FOCUS, LV_STATE_FOCUS_KEY);
+        lv_obj_set_style_text_color(_taDevName, COL_TEXT, 0);
+        lv_obj_set_style_text_font(_taDevName, &lv_font_montserrat_12, 0);
+        lv_obj_set_style_border_color(_taDevName, lv_color_hex(0x2A3A54), 0);
+        lv_obj_set_style_border_width(_taDevName, 1, 0);
+        lv_obj_set_style_border_color(_taDevName, COL_AMBER, LV_STATE_FOCUSED);
+        lv_obj_set_style_border_width(_taDevName, 1, LV_STATE_FOCUSED);
+        lv_obj_set_style_border_color(_taDevName, COL_AMBER, LV_STATE_FOCUS_KEY);
+        lv_obj_set_style_border_width(_taDevName, 1, LV_STATE_FOCUS_KEY);
+        lv_obj_set_style_radius(_taDevName, 4, 0);
+        lv_obj_add_event_cb(_taDevName, [](lv_event_t*) { saveDeviceName(true); }, LV_EVENT_READY, nullptr);
+        lv_obj_add_event_cb(_taDevName, [](lv_event_t*) { saveDeviceName(false); }, LV_EVENT_DEFOCUSED, nullptr);
+        lv_obj_add_event_cb(_taDevName, [](lv_event_t* e) {
+            lv_obj_t* card = static_cast<lv_obj_t*>(lv_event_get_user_data(e));
+            if (card) lv_obj_scroll_to_view(card, LV_ANIM_OFF);
+        }, LV_EVENT_FOCUSED, nameCard);
+        lv_obj_add_event_cb(_taDevName, handleSettingsEscKey, LV_EVENT_KEY, nullptr);
+
+        // Toggle rows
+        lv_obj_t* btnSleep = makeSettingToggleRow(_settingsList, "Screen Sleep", &_lblSetSleepVal);
+        lv_obj_add_event_cb(btnSleep, [](lv_event_t*) {
+            AppSettingsData cfg = AppSettings::get();
+            cfg.screenSleepSec = AppSettings::nextScreenSleep(cfg.screenSleepSec);
+            AppSettings::save(cfg);
+            refreshSettingsLabels();
+            setSettingsToast("Screen sleep updated", COL_CYAN);
+        }, LV_EVENT_CLICKED, nullptr);
+
+        lv_obj_t* btnPair = makeSettingToggleRow(_settingsList, "Pair Window", &_lblSetPairVal);
+        lv_obj_add_event_cb(btnPair, [](lv_event_t*) {
+            AppSettingsData cfg = AppSettings::get();
+            cfg.pairWindowSec = AppSettings::nextPairWindow(cfg.pairWindowSec);
+            AppSettings::save(cfg);
+            refreshSettingsLabels();
+            setSettingsToast("Pair window updated", COL_CYAN);
+        }, LV_EVENT_CLICKED, nullptr);
+
+        lv_obj_t* btnSas = makeSettingToggleRow(_settingsList, "SAS Timeout", &_lblSetSasVal);
+        lv_obj_add_event_cb(btnSas, [](lv_event_t*) {
+            AppSettingsData cfg = AppSettings::get();
+            cfg.sasTimeoutSec = AppSettings::nextSasTimeout(cfg.sasTimeoutSec);
+            AppSettings::save(cfg);
+            refreshSettingsLabels();
+            setSettingsToast("SAS timeout updated", COL_CYAN);
+        }, LV_EVENT_CLICKED, nullptr);
+
+        lv_obj_t* btnBeep = makeSettingToggleRow(_settingsList, "Msg Beep", &_lblSetBeepVal);
+        lv_obj_add_event_cb(btnBeep, [](lv_event_t*) {
+            AppSettingsData cfg = AppSettings::get();
+            cfg.msgBeep = !cfg.msgBeep;
+            AppSettings::save(cfg);
+            refreshSettingsLabels();
+            if (cfg.msgBeep) DisplayAndKeypad::playConfirmChirp();
+            setSettingsToast(cfg.msgBeep ? "Msg beep ON" : "Msg beep OFF",
+                             cfg.msgBeep ? COL_EMERALD : COL_MUTED);
+        }, LV_EVENT_CLICKED, nullptr);
+
+        // Bottom toast/hint bar (160x16)
+        lv_obj_t* foot = makeBox(_scrSettings);
+        lv_obj_set_size(foot, 160, 16);
+        lv_obj_align(foot, LV_ALIGN_BOTTOM_MID, 0, 0);
+        lv_obj_set_style_bg_color(foot, COL_FOOTER, 0);
+        lv_obj_set_style_border_color(foot, COL_BORDER, 0);
+        lv_obj_set_style_border_width(foot, 1, 0);
+        lv_obj_set_style_border_side(foot, LV_BORDER_SIDE_TOP, 0);
+
+        _lblSetStatus = lv_label_create(foot);
+        lv_obj_set_width(_lblSetStatus, 152);
+        lv_label_set_long_mode(_lblSetStatus, LV_LABEL_LONG_CLIP);
+        lv_obj_set_style_text_font(_lblSetStatus, &lv_font_montserrat_10, 0);
+        lv_obj_set_style_text_color(_lblSetStatus, COL_MUTED, 0);
+        lv_label_set_text(_lblSetStatus, LV_SYMBOL_OK " Toggle | Back Home");
+        lv_obj_align(_lblSetStatus, LV_ALIGN_LEFT_MID, 5, 0);
+
+        lv_group_add_obj(_grpSettings, _taDevName);
+        lv_group_add_obj(_grpSettings, btnSleep);
+        lv_group_add_obj(_grpSettings, btnPair);
+        lv_group_add_obj(_grpSettings, btnSas);
+        lv_group_add_obj(_grpSettings, btnBeep);
+        lv_group_add_obj(_grpSettings, btnBack);
+
+        refreshSettingsLabels();
+    }
+
+    static void showSettings() {
+        AppSettingsData cfg = AppSettings::get();
+        if (_taDevName) {
+            lv_textarea_set_text(_taDevName, cfg.deviceName);
+        }
+        refreshSettingsLabels();
+        updateT9Indicator();
+        setSettingsToast(LV_SYMBOL_OK " Toggle | Back Home", COL_MUTED);
+        if (_settingsList) {
+            lv_obj_scroll_to_y(_settingsList, 0, LV_ANIM_OFF);
+        }
+        lv_scr_load(_scrSettings);
+        if (DisplayAndKeypad::keypadIndev) {
+            lv_indev_set_group(DisplayAndKeypad::keypadIndev, _grpSettings);
+        }
+        if (_taDevName) {
+            lv_group_focus_obj(_taDevName);
+        }
     }
 };

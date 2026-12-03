@@ -4,6 +4,7 @@
 #include <esp_pm.h>
 #include <esp_sleep.h>
 #include "AppEvents.h"
+#include "AppSettings.h"
 #include "BoardPins.h"
 #include "PowerCryptoGuards.h"
 #include "Hardware/DisplayAndKeypad.h"
@@ -55,6 +56,7 @@ void setup() {
                   static_cast<unsigned int>((ESP.getEfuseMac() >> 32) & 0xFFFF),
                   DisplayAndKeypad::hwRev);
     Serial.flush();
+    AppSettings::load(ESP.getEfuseMac());
     ChatterAppUI::init(ESP.getEfuseMac());
 
     // Queue depth 4 keeps both 796-byte queues under ~6.5 KB RAM total

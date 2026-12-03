@@ -260,6 +260,36 @@ public:
         prefs.end();
     }
 
+    bool savePeerName(uint64_t peerUid, const char* name) {
+        if (!_unlocked || !name || !name[0]) return false;
+        char key[15];
+        snprintf(key, sizeof(key), "n%012llx",
+                 static_cast<unsigned long long>(peerUid & 0xFFFFFFFFFFFFULL));
+
+        Preferences prefs;
+        if (!prefs.begin(NS_PEERS, false)) return false;
+        prefs.putString(key, name);
+        prefs.end();
+        return true;
+    }
+
+    bool loadPeerName(uint64_t peerUid, char* outName, size_t maxLen) {
+        if (!_unlocked || !outName || maxLen == 0) return false;
+        outName[0] = '\0';
+        char key[15];
+        snprintf(key, sizeof(key), "n%012llx",
+                 static_cast<unsigned long long>(peerUid & 0xFFFFFFFFFFFFULL));
+
+        Preferences prefs;
+        if (!prefs.begin(NS_PEERS, true)) return false;
+        String val = prefs.getString(key, "");
+        prefs.end();
+        if (val.length() == 0) return false;
+        strncpy(outName, val.c_str(), maxLen - 1);
+        outName[maxLen - 1] = '\0';
+        return true;
+    }
+
 private:
     bool    _unlocked = false;
     uint8_t _ramKek[32]{};
