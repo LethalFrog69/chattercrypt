@@ -22,20 +22,28 @@ public:
     static void init(uint64_t myUid) {
         _myUid = myUid;
 
-        _scrPin  = lv_obj_create(nullptr);
-        _scrHome = lv_obj_create(nullptr);
-        _scrChat = lv_obj_create(nullptr);
+        _scrPin   = lv_obj_create(nullptr);
+        _scrHome  = lv_obj_create(nullptr);
+        _scrPeers = lv_obj_create(nullptr);
+        _scrChat  = lv_obj_create(nullptr);
+        _scrRange = lv_obj_create(nullptr);
         styleScreen(_scrPin);
         styleScreen(_scrHome);
+        styleScreen(_scrPeers);
         styleScreen(_scrChat);
+        styleScreen(_scrRange);
 
-        _grpPin  = lv_group_create();
-        _grpHome = lv_group_create();
-        _grpChat = lv_group_create();
+        _grpPin   = lv_group_create();
+        _grpHome  = lv_group_create();
+        _grpPeers = lv_group_create();
+        _grpChat  = lv_group_create();
+        _grpRange = lv_group_create();
 
         buildPinScreen();
         buildHomeScreen();
+        buildPeersScreen();
         buildChatScreen();
+        buildRangeScreen();
         showPinScreen();
     }
 
@@ -70,19 +78,22 @@ public:
     }
 
     static void onDiscoveryState(bool active) {
-        if (_rfPill && _lblRfPill) {
+        auto updatePill = [active](lv_obj_t* pill, lv_obj_t* lbl) {
+            if (!pill || !lbl) return;
             if (active) {
-                lv_obj_set_style_bg_color(_rfPill, lv_color_hex(0x78350F), 0);
-                lv_obj_set_style_border_color(_rfPill, COL_AMBER, 0);
-                lv_obj_set_style_text_color(_lblRfPill, COL_AMBER, 0);
-                lv_label_set_text(_lblRfPill, "PAIR");
+                lv_obj_set_style_bg_color(pill, lv_color_hex(0x78350F), 0);
+                lv_obj_set_style_border_color(pill, COL_AMBER, 0);
+                lv_obj_set_style_text_color(lbl, COL_AMBER, 0);
+                lv_label_set_text(lbl, "PAIR");
             } else {
-                lv_obj_set_style_bg_color(_rfPill, lv_color_hex(0x1E293B), 0);
-                lv_obj_set_style_border_color(_rfPill, lv_color_hex(0x334155), 0);
-                lv_obj_set_style_text_color(_lblRfPill, COL_CYAN, 0);
-                lv_label_set_text(_lblRfPill, "868");
+                lv_obj_set_style_bg_color(pill, lv_color_hex(0x1E293B), 0);
+                lv_obj_set_style_border_color(pill, lv_color_hex(0x334155), 0);
+                lv_obj_set_style_text_color(lbl, COL_CYAN, 0);
+                lv_label_set_text(lbl, "868");
             }
-        }
+        };
+        updatePill(_rfPill, _lblRfPill);
+        updatePill(_peersRfPill, _lblPeersRfPill);
         setStatusToast(active ? "Pair Window: 60s" : "Pair Window Closed",
                        active ? COL_AMBER : COL_MUTED);
     }
@@ -165,6 +176,110 @@ public:
         });
     }
 
+    static void onRangeUpdate(const RangeStats& st) {
+        if (!_scrRange) return;
+        _rngMode = (st.mode == RangeTestMode::OFF) ? _rngMode : st.mode;
+        _rngSf   = st.sf;
+        _rngPwr  = st.txPowerDbm;
+        refreshRangeControls();
+
+        const bool isTx = (_rngMode == RangeTestMode::TX_PING);
+        const bool hasLocal = (st.rxCount > 0 && (st.gotReply || !isTx));
+        const bool hasPeer  = (isTx && st.rxCount > 0 && st.gotReply);
+
+        auto setRssiLabel = [](lv_obj_t* lbl, bool valid, int16_t val10) {
+            if (!lbl) return;
+            if (!valid) {
+                lv_obj_set_style_text_color(lbl, COL_MUTED, 0);
+                lv_label_set_text(lbl, "--.-");
+                return;
+            }
+            char buf[16];
+            formatTenths(buf, sizeof(buf), val10, false);
+            lv_label_set_text(lbl, buf);
+            lv_color_t col = (val10 >= -850) ? COL_EMERALD
+                           : (val10 >= -1050) ? COL_AMBER
+                                              : COL_CORAL;
+            lv_obj_set_style_text_color(lbl, col, 0);
+        };
+
+        auto setSnrLabel = [](lv_obj_t* lbl, bool valid, int16_t val10) {
+            if (!lbl) return;
+            if (!valid) {
+                lv_label_set_text(lbl, "SNR --.-");
+                return;
+            }
+            char num[12];
+            formatTenths(num, sizeof(num), val10, true);
+            char buf[20];
+            snprintf(buf, sizeof(buf), "SNR %s", num);
+            lv_label_set_text(lbl, buf);
+        };
+
+        setRssiLabel(_lblRngLocalRssi, hasLocal, st.localRssi10);
+        setSnrLabel(_lblRngLocalSnr, hasLocal, st.localSnr10);
+        setRssiLabel(_lblRngPeerRssi, hasPeer, st.peerRssi10);
+        setSnrLabel(_lblRngPeerSnr, hasPeer, st.peerSnr10);
+
+        if (_rngSigFill) {
+            int w = 0;
+            lv_color_t barCol = COL_CYAN;
+            if (hasLocal) {
+                int32_t clamped = constrain(static_cast<int32_t>(st.localRssi10), -1250, -350);
+                w = static_cast<int>(((clamped + 1250) * 80) / 900);
+                if (w < 4) w = 4;
+                barCol = (st.localRssi10 >= -850) ? COL_EMERALD
+                       : (st.localRssi10 >= -1050) ? COL_AMBER
+                                                   : COL_CORAL;
+            }
+            lv_obj_set_width(_rngSigFill, w);
+            lv_obj_set_style_bg_color(_rngSigFill, barCol, 0);
+        }
+
+        if (_lblRngRtt) {
+            char buf[24];
+            if (isTx) {
+                if (st.txCount == 0) {
+                    snprintf(buf, sizeof(buf), "Ready");
+                    lv_obj_set_style_text_color(_lblRngRtt, COL_MUTED, 0);
+                } else if (st.gotReply) {
+                    snprintf(buf, sizeof(buf), "RTT %lums", static_cast<unsigned long>(st.rttMs));
+                    lv_obj_set_style_text_color(_lblRngRtt, COL_TEXT, 0);
+                } else {
+                    snprintf(buf, sizeof(buf), "TIMEOUT");
+                    lv_obj_set_style_text_color(_lblRngRtt, COL_CORAL, 0);
+                }
+            } else {
+                if (st.rxCount > 0) {
+                    snprintf(buf, sizeof(buf), "SEQ #%lu", static_cast<unsigned long>(st.seq));
+                    lv_obj_set_style_text_color(_lblRngRtt, COL_EMERALD, 0);
+                } else {
+                    snprintf(buf, sizeof(buf), "Listening");
+                    lv_obj_set_style_text_color(_lblRngRtt, COL_MUTED, 0);
+                }
+            }
+            lv_label_set_text(_lblRngRtt, buf);
+        }
+
+        if (_lblRngStats) {
+            char buf[32];
+            if (isTx) {
+                uint32_t lossPct = (st.txCount > 0 && st.txCount >= st.rxCount)
+                    ? ((st.txCount - st.rxCount) * 100U) / st.txCount : 0U;
+                snprintf(buf, sizeof(buf), "OK %lu/%lu L:%lu%%",
+                         static_cast<unsigned long>(st.rxCount),
+                         static_cast<unsigned long>(st.txCount),
+                         static_cast<unsigned long>(lossPct));
+                lv_obj_set_style_text_color(_lblRngStats,
+                                            (lossPct == 0) ? COL_EMERALD : COL_AMBER, 0);
+            } else {
+                snprintf(buf, sizeof(buf), "Pongs: %lu", static_cast<unsigned long>(st.rxCount));
+                lv_obj_set_style_text_color(_lblRngStats, COL_EMERALD, 0);
+            }
+            lv_label_set_text(_lblRngStats, buf);
+        }
+    }
+
 private:
     // Modern Dark Vault Palette
     static inline const lv_color_t COL_BG         = lv_color_hex(0x090D16);
@@ -195,15 +310,27 @@ private:
     static inline lv_obj_t*   _lblPinOverflow  = nullptr;
 
     static inline lv_obj_t*   _scrHome         = nullptr;
+    static inline lv_obj_t*   _scrPeers        = nullptr;
     static inline lv_obj_t*   _scrChat         = nullptr;
+    static inline lv_obj_t*   _scrRange        = nullptr;
     static inline lv_group_t* _grpHome         = nullptr;
+    static inline lv_group_t* _grpPeers        = nullptr;
     static inline lv_group_t* _grpChat         = nullptr;
+    static inline lv_group_t* _grpRange        = nullptr;
 
     static inline lv_obj_t*   _rfPill          = nullptr;
     static inline lv_obj_t*   _lblRfPill       = nullptr;
     static inline lv_obj_t*   _batFill         = nullptr;
     static inline lv_obj_t*   _lblBattery      = nullptr;
     static inline lv_obj_t*   _lblStatus       = nullptr;
+    static inline lv_obj_t*   _btnMenuMsgs     = nullptr;
+    static inline lv_obj_t*   _btnMenuRange    = nullptr;
+    static inline lv_obj_t*   _lblMenuMsgsSub  = nullptr;
+
+    static inline lv_obj_t*   _peersRfPill     = nullptr;
+    static inline lv_obj_t*   _lblPeersRfPill  = nullptr;
+    static inline lv_obj_t*   _lblPeersStatus  = nullptr;
+    static inline lv_obj_t*   _peersBtnBack    = nullptr;
     static inline lv_obj_t*   _peerList        = nullptr;
 
     static inline lv_obj_t*   _peerDot         = nullptr;
@@ -212,8 +339,31 @@ private:
     static inline lv_obj_t*   _chatHistory     = nullptr;
     static inline lv_obj_t*   _taComposer      = nullptr;
 
+    static inline RangeTestMode _rngMode       = RangeTestMode::TX_PING;
+    static inline uint8_t       _rngSf         = 9;
+    static inline int8_t        _rngPwr        = 14;
+    static inline lv_obj_t*     _rngModePill   = nullptr;
+    static inline lv_obj_t*     _lblRngBadge   = nullptr;
+    static inline lv_obj_t*     _btnRngMode    = nullptr;
+    static inline lv_obj_t*     _lblRngModeBtn = nullptr;
+    static inline lv_obj_t*     _lblRngSfBtn   = nullptr;
+    static inline lv_obj_t*     _lblRngPwrBtn  = nullptr;
+    static inline lv_obj_t*     _lblRngLocalRssi = nullptr;
+    static inline lv_obj_t*     _lblRngLocalSnr  = nullptr;
+    static inline lv_obj_t*     _lblRngPeerRssi  = nullptr;
+    static inline lv_obj_t*     _lblRngPeerSnr   = nullptr;
+    static inline lv_obj_t*     _rngSigFill      = nullptr;
+    static inline lv_obj_t*     _lblRngRtt       = nullptr;
+    static inline lv_obj_t*     _lblRngStats     = nullptr;
+
     static inline std::vector<PeerEntry>     _peers;
     static inline std::vector<PendingBubble> _pendingBubbles;
+
+    static void formatTenths(char* out, size_t n, int16_t val10, bool showPlus) {
+        const char* sign = (val10 < 0) ? "-" : (showPlus && val10 > 0 ? "+" : "");
+        int absVal = (val10 < 0) ? -static_cast<int>(val10) : static_cast<int>(val10);
+        snprintf(out, n, "%s%d.%d", sign, absVal / 10, absVal % 10);
+    }
 
     static uint16_t shortUid(uint64_t uid) {
         return static_cast<uint16_t>((uid >> 32) & 0xFFFF);
@@ -463,6 +613,72 @@ private:
         lv_group_focus_obj(_taPin);
     }
 
+    static lv_obj_t* makeMenuItem(lv_obj_t* parent, const char* symbol,
+                                  const char* title, const char* subtitle,
+                                  lv_color_t focusBg, lv_color_t accent,
+                                  lv_color_t icoBgCol, lv_obj_t** outSubLbl) {
+        lv_obj_t* btn = lv_btn_create(parent);
+        lv_obj_set_size(btn, 148, 37);
+        lv_obj_clear_flag(btn, LV_OBJ_FLAG_SCROLLABLE);
+        clearFocusHalo(btn);
+        lv_obj_set_style_pad_all(btn, 0, 0);
+        lv_obj_set_style_radius(btn, 6, 0);
+        lv_obj_set_style_bg_color(btn, COL_CARD, 0);
+        lv_obj_set_style_bg_color(btn, focusBg, LV_STATE_FOCUSED);
+        lv_obj_set_style_bg_color(btn, focusBg, LV_STATE_FOCUS_KEY);
+        lv_obj_set_style_border_color(btn, COL_BORDER, 0);
+        lv_obj_set_style_border_width(btn, 1, 0);
+        lv_obj_set_style_border_color(btn, accent, LV_STATE_FOCUSED);
+        lv_obj_set_style_border_width(btn, 1, LV_STATE_FOCUSED);
+        lv_obj_set_style_border_color(btn, accent, LV_STATE_FOCUS_KEY);
+        lv_obj_set_style_border_width(btn, 1, LV_STATE_FOCUS_KEY);
+
+        lv_obj_t* icoBg = makeBox(btn);
+        lv_obj_set_size(icoBg, 24, 24);
+        lv_obj_align(icoBg, LV_ALIGN_LEFT_MID, 6, 0);
+        lv_obj_clear_flag(icoBg, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_style_radius(icoBg, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_bg_color(icoBg, icoBgCol, 0);
+
+        lv_obj_t* ico = lv_label_create(icoBg);
+        lv_label_set_text(ico, symbol);
+        lv_obj_set_style_text_font(ico, &lv_font_montserrat_12, 0);
+        lv_obj_set_style_text_color(ico, accent, 0);
+        lv_obj_center(ico);
+
+        lv_obj_t* lblTitle = lv_label_create(btn);
+        lv_label_set_text(lblTitle, title);
+        lv_obj_set_style_text_font(lblTitle, &lv_font_montserrat_12, 0);
+        lv_obj_set_style_text_color(lblTitle, COL_TEXT, 0);
+        lv_obj_set_pos(lblTitle, 35, 5);
+
+        lv_obj_t* lblSub = lv_label_create(btn);
+        lv_label_set_text(lblSub, subtitle);
+        lv_obj_set_style_text_font(lblSub, &lv_font_montserrat_10, 0);
+        lv_obj_set_style_text_color(lblSub, COL_MUTED, 0);
+        lv_obj_set_pos(lblSub, 35, 20);
+        if (outSubLbl) *outSubLbl = lblSub;
+
+        lv_obj_t* chev = lv_label_create(btn);
+        lv_label_set_text(chev, LV_SYMBOL_RIGHT);
+        lv_obj_set_style_text_font(chev, &lv_font_montserrat_10, 0);
+        lv_obj_set_style_text_color(chev, accent, 0);
+        lv_obj_align(chev, LV_ALIGN_RIGHT_MID, -7, 0);
+
+        return btn;
+    }
+
+    static void updateMenuPeerCount() {
+        if (!_lblMenuMsgsSub) return;
+        if (_peers.empty()) {
+            lv_label_set_text(_lblMenuMsgsSub, "E2EE chat & pair");
+        } else {
+            lv_label_set_text_fmt(_lblMenuMsgsSub, "%u %s saved",
+                                  static_cast<unsigned int>(_peers.size()),
+                                  (_peers.size() == 1) ? "peer" : "peers");
+        }
+    }
+
     static void buildHomeScreen() {
         // Top status bar (160x20)
         lv_obj_t* bar = makeBox(_scrHome);
@@ -528,18 +744,33 @@ private:
         lv_obj_set_style_bg_color(batNub, COL_MUTED, 0);
         lv_obj_set_style_radius(batNub, 1, 0);
 
-        // Card feed container (160x92, y=20..112)
-        _peerList = makeBox(_scrHome);
-        lv_obj_add_flag(_peerList, LV_OBJ_FLAG_SCROLLABLE);
-        lv_obj_set_size(_peerList, 160, 92);
-        lv_obj_align(_peerList, LV_ALIGN_TOP_MID, 0, 20);
-        lv_obj_set_flex_flow(_peerList, LV_FLEX_FLOW_COLUMN);
-        lv_obj_set_style_bg_color(_peerList, COL_BG, 0);
-        lv_obj_set_style_pad_all(_peerList, 4, 0);
-        lv_obj_set_style_pad_row(_peerList, 4, 0);
-        styleThinScrollbar(_peerList);
+        // Main Menu container (160x92, y=20..112)
+        lv_obj_t* menu = makeBox(_scrHome);
+        lv_obj_add_flag(menu, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_size(menu, 160, 92);
+        lv_obj_align(menu, LV_ALIGN_TOP_MID, 0, 20);
+        lv_obj_set_flex_flow(menu, LV_FLEX_FLOW_COLUMN);
+        lv_obj_set_style_bg_color(menu, COL_BG, 0);
+        lv_obj_set_style_pad_all(menu, 6, 0);
+        lv_obj_set_style_pad_row(menu, 6, 0);
+        styleThinScrollbar(menu);
 
-        // Bottom toast/status bar (160x16)
+        _btnMenuMsgs = makeMenuItem(
+            menu, LV_SYMBOL_ENVELOPE, "Messages", "E2EE chat & pair",
+            lv_color_hex(0x16334D), COL_CYAN, lv_color_hex(0x164E63), &_lblMenuMsgsSub);
+        lv_obj_add_event_cb(_btnMenuMsgs, [](lv_event_t*) { showPeers(); },
+                            LV_EVENT_CLICKED, nullptr);
+
+        _btnMenuRange = makeMenuItem(
+            menu, LV_SYMBOL_GPS, "Range Test", "868 MHz RSSI / SNR",
+            lv_color_hex(0x113B38), COL_EMERALD, lv_color_hex(0x115E59), nullptr);
+        lv_obj_add_event_cb(_btnMenuRange, [](lv_event_t*) { openRangeTest(); },
+                            LV_EVENT_CLICKED, nullptr);
+
+        lv_group_add_obj(_grpHome, _btnMenuMsgs);
+        lv_group_add_obj(_grpHome, _btnMenuRange);
+
+        // Bottom toast/nav bar (160x16)
         lv_obj_t* foot = makeBox(_scrHome);
         lv_obj_set_size(foot, 160, 16);
         lv_obj_align(foot, LV_ALIGN_BOTTOM_MID, 0, 0);
@@ -552,16 +783,106 @@ private:
         lv_obj_set_width(_lblStatus, 152);
         lv_label_set_long_mode(_lblStatus, LV_LABEL_LONG_CLIP);
         lv_obj_set_style_text_font(_lblStatus, &lv_font_montserrat_10, 0);
-        lv_obj_set_style_text_color(_lblStatus, COL_EMERALD, 0);
-        lv_label_set_text(_lblStatus, "E2EE Ready");
+        lv_obj_set_style_text_color(_lblStatus, COL_MUTED, 0);
+        lv_label_set_text(_lblStatus, LV_SYMBOL_UP LV_SYMBOL_DOWN " Nav | " LV_SYMBOL_OK " Open");
         lv_obj_align(_lblStatus, LV_ALIGN_LEFT_MID, 5, 0);
+    }
+
+    static void handlePeersEscKey(lv_event_t* e) {
+        if (lv_event_get_key(e) == LV_KEY_ESC) {
+            showHome();
+        }
+    }
+
+    static void buildPeersScreen() {
+        // Top header bar (160x20)
+        lv_obj_t* bar = makeBox(_scrPeers);
+        lv_obj_set_size(bar, 160, 20);
+        lv_obj_align(bar, LV_ALIGN_TOP_MID, 0, 0);
+        lv_obj_set_style_bg_color(bar, COL_SURFACE, 0);
+        lv_obj_set_style_border_color(bar, COL_BORDER, 0);
+        lv_obj_set_style_border_width(bar, 1, 0);
+        lv_obj_set_style_border_side(bar, LV_BORDER_SIDE_BOTTOM, 0);
+
+        _peersBtnBack = lv_btn_create(bar);
+        lv_obj_set_size(_peersBtnBack, 22, 16);
+        lv_obj_align(_peersBtnBack, LV_ALIGN_LEFT_MID, 3, 0);
+        clearFocusHalo(_peersBtnBack);
+        lv_obj_set_style_pad_all(_peersBtnBack, 0, 0);
+        lv_obj_set_style_radius(_peersBtnBack, 4, 0);
+        lv_obj_set_style_bg_color(_peersBtnBack, lv_color_hex(0x1E293B), 0);
+        lv_obj_set_style_bg_color(_peersBtnBack, lv_color_hex(0x243B55), LV_STATE_FOCUSED);
+        lv_obj_set_style_bg_color(_peersBtnBack, lv_color_hex(0x243B55), LV_STATE_FOCUS_KEY);
+        lv_obj_set_style_border_color(_peersBtnBack, lv_color_hex(0x334155), 0);
+        lv_obj_set_style_border_width(_peersBtnBack, 1, 0);
+        lv_obj_set_style_border_color(_peersBtnBack, COL_CYAN, LV_STATE_FOCUSED);
+        lv_obj_set_style_border_width(_peersBtnBack, 1, LV_STATE_FOCUSED);
+        lv_obj_set_style_border_color(_peersBtnBack, COL_CYAN, LV_STATE_FOCUS_KEY);
+        lv_obj_set_style_border_width(_peersBtnBack, 1, LV_STATE_FOCUS_KEY);
+        lv_obj_add_event_cb(_peersBtnBack, [](lv_event_t*) { showHome(); }, LV_EVENT_CLICKED, nullptr);
+        lv_obj_add_event_cb(_peersBtnBack, handlePeersEscKey, LV_EVENT_KEY, nullptr);
+
+        lv_obj_t* lblBack = lv_label_create(_peersBtnBack);
+        lv_label_set_text(lblBack, LV_SYMBOL_LEFT);
+        lv_obj_set_style_text_font(lblBack, &lv_font_montserrat_10, 0);
+        lv_obj_set_style_text_color(lblBack, COL_TEXT, 0);
+        lv_obj_center(lblBack);
+
+        lv_obj_t* title = lv_label_create(bar);
+        lv_label_set_text(title, "MESSAGES");
+        lv_obj_set_style_text_font(title, &lv_font_montserrat_12, 0);
+        lv_obj_set_style_text_color(title, COL_TEXT, 0);
+        lv_obj_align(title, LV_ALIGN_LEFT_MID, 29, 0);
+
+        _peersRfPill = makeBox(bar);
+        lv_obj_set_size(_peersRfPill, 34, 14);
+        lv_obj_align(_peersRfPill, LV_ALIGN_RIGHT_MID, -3, 0);
+        lv_obj_set_style_bg_color(_peersRfPill, lv_color_hex(0x1E293B), 0);
+        lv_obj_set_style_border_color(_peersRfPill, lv_color_hex(0x334155), 0);
+        lv_obj_set_style_border_width(_peersRfPill, 1, 0);
+        lv_obj_set_style_radius(_peersRfPill, 4, 0);
+
+        _lblPeersRfPill = lv_label_create(_peersRfPill);
+        lv_label_set_text(_lblPeersRfPill, "868");
+        lv_obj_set_style_text_font(_lblPeersRfPill, &lv_font_montserrat_10, 0);
+        lv_obj_set_style_text_color(_lblPeersRfPill, COL_CYAN, 0);
+        lv_obj_center(_lblPeersRfPill);
+
+        // Card feed container (160x92, y=20..112)
+        _peerList = makeBox(_scrPeers);
+        lv_obj_add_flag(_peerList, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_size(_peerList, 160, 92);
+        lv_obj_align(_peerList, LV_ALIGN_TOP_MID, 0, 20);
+        lv_obj_set_flex_flow(_peerList, LV_FLEX_FLOW_COLUMN);
+        lv_obj_set_style_bg_color(_peerList, COL_BG, 0);
+        lv_obj_set_style_pad_all(_peerList, 4, 0);
+        lv_obj_set_style_pad_row(_peerList, 4, 0);
+        styleThinScrollbar(_peerList);
+
+        // Bottom toast/status bar (160x16)
+        lv_obj_t* foot = makeBox(_scrPeers);
+        lv_obj_set_size(foot, 160, 16);
+        lv_obj_align(foot, LV_ALIGN_BOTTOM_MID, 0, 0);
+        lv_obj_set_style_bg_color(foot, COL_FOOTER, 0);
+        lv_obj_set_style_border_color(foot, COL_BORDER, 0);
+        lv_obj_set_style_border_width(foot, 1, 0);
+        lv_obj_set_style_border_side(foot, LV_BORDER_SIDE_TOP, 0);
+
+        _lblPeersStatus = lv_label_create(foot);
+        lv_obj_set_width(_lblPeersStatus, 152);
+        lv_label_set_long_mode(_lblPeersStatus, LV_LABEL_LONG_CLIP);
+        lv_obj_set_style_text_font(_lblPeersStatus, &lv_font_montserrat_10, 0);
+        lv_obj_set_style_text_color(_lblPeersStatus, COL_EMERALD, 0);
+        lv_label_set_text(_lblPeersStatus, "E2EE Ready");
+        lv_obj_align(_lblPeersStatus, LV_ALIGN_LEFT_MID, 5, 0);
 
         rebuildPeerList();
     }
 
     static void rebuildPeerList() {
+        updateMenuPeerCount();
         lv_obj_clean(_peerList);
-        lv_group_remove_all_objs(_grpHome);
+        lv_group_remove_all_objs(_grpPeers);
 
         // Action Card: Scan & Pair
         lv_obj_t* scanCard = lv_btn_create(_peerList);
@@ -585,6 +906,7 @@ private:
             cmd.type = RadioCmdType::SEND_BEACON;
             xQueueSend(gRadioQueue, &cmd, pdMS_TO_TICKS(50));
         }, LV_EVENT_CLICKED, nullptr);
+        lv_obj_add_event_cb(scanCard, handlePeersEscKey, LV_EVENT_KEY, nullptr);
 
         lv_obj_t* icoBg = makeBox(scanCard);
         lv_obj_set_size(icoBg, 18, 18);
@@ -611,7 +933,7 @@ private:
         lv_obj_set_style_text_color(chev, COL_CYAN, 0);
         lv_obj_align(chev, LV_ALIGN_RIGHT_MID, -6, 0);
 
-        lv_group_add_obj(_grpHome, scanCard);
+        lv_group_add_obj(_grpPeers, scanCard);
 
         if (_peers.empty()) {
             lv_obj_t* emptyCard = makeBox(_peerList);
@@ -622,11 +944,13 @@ private:
             lv_obj_set_style_radius(emptyCard, 6, 0);
 
             lv_obj_t* lblEmpty = lv_label_create(emptyCard);
-            lv_label_set_text(lblEmpty, "No peers yet.\nPress OK on Scan & Pair.");
+            lv_label_set_text(lblEmpty, "No peers yet.\nPress " LV_SYMBOL_OK " on Scan & Pair.");
             lv_obj_set_style_text_font(lblEmpty, &lv_font_montserrat_10, 0);
             lv_obj_set_style_text_color(lblEmpty, lv_color_hex(0x64748B), 0);
             lv_obj_set_style_text_align(lblEmpty, LV_TEXT_ALIGN_CENTER, 0);
             lv_obj_center(lblEmpty);
+
+            if (_peersBtnBack) lv_group_add_obj(_grpPeers, _peersBtnBack);
             return;
         }
 
@@ -663,6 +987,7 @@ private:
                     xQueueSend(gRadioQueue, &cmd, pdMS_TO_TICKS(50));
                 }
             }, LV_EVENT_CLICKED, reinterpret_cast<void*>(i));
+            lv_obj_add_event_cb(card, handlePeersEscKey, LV_EVENT_KEY, nullptr);
 
             // Circular HSV avatar + initials
             lv_obj_t* avatar = makeBox(card);
@@ -711,13 +1036,15 @@ private:
             lv_obj_set_style_text_color(pChev, COL_MUTED, 0);
             lv_obj_align(pChev, LV_ALIGN_RIGHT_MID, -6, 0);
 
-            lv_group_add_obj(_grpHome, card);
+            lv_group_add_obj(_grpPeers, card);
         }
+
+        if (_peersBtnBack) lv_group_add_obj(_grpPeers, _peersBtnBack);
     }
 
     static void handleChatEscKey(lv_event_t* e) {
         if (lv_event_get_key(e) == LV_KEY_ESC) {
-            showHome();
+            showPeers();
         }
     }
 
@@ -746,7 +1073,7 @@ private:
         lv_obj_set_style_border_width(btnBack, 1, LV_STATE_FOCUSED);
         lv_obj_set_style_border_color(btnBack, COL_CYAN, LV_STATE_FOCUS_KEY);
         lv_obj_set_style_border_width(btnBack, 1, LV_STATE_FOCUS_KEY);
-        lv_obj_add_event_cb(btnBack, [](lv_event_t*) { showHome(); }, LV_EVENT_CLICKED, nullptr);
+        lv_obj_add_event_cb(btnBack, [](lv_event_t*) { showPeers(); }, LV_EVENT_CLICKED, nullptr);
         lv_obj_add_event_cb(btnBack, handleChatEscKey, LV_EVENT_KEY, nullptr);
 
         lv_obj_t* lblBack = lv_label_create(btnBack);
@@ -866,6 +1193,20 @@ private:
         if (DisplayAndKeypad::keypadIndev) {
             lv_indev_set_group(DisplayAndKeypad::keypadIndev, _grpHome);
         }
+        if (_btnMenuMsgs) {
+            lv_group_focus_obj(_btnMenuMsgs);
+        }
+    }
+
+    static void showPeers() {
+        _pendingBubbles.clear();
+        lv_scr_load(_scrPeers);
+        if (DisplayAndKeypad::keypadIndev) {
+            lv_indev_set_group(DisplayAndKeypad::keypadIndev, _grpPeers);
+        }
+        if (_peerList && lv_obj_get_child_cnt(_peerList) > 0) {
+            lv_group_focus_obj(lv_obj_get_child(_peerList, 0));
+        }
     }
 
     static void openChat(uint64_t peerUid) {
@@ -980,5 +1321,290 @@ private:
             lv_obj_set_style_text_color(_lblStatus, col, 0);
             lv_label_set_text(_lblStatus, msg);
         }
+        if (_lblPeersStatus) {
+            lv_obj_set_style_text_color(_lblPeersStatus, col, 0);
+            lv_label_set_text(_lblPeersStatus, msg);
+        }
+    }
+
+    static void handleRangeEscKey(lv_event_t* e) {
+        if (lv_event_get_key(e) == LV_KEY_ESC) {
+            closeRangeTest();
+        }
+    }
+
+    static void sendRangeConfig(bool reset) {
+        RadioCmd cmd{};
+        cmd.type           = RadioCmdType::RANGE_CONFIG;
+        cmd.rangeMode      = _rngMode;
+        cmd.rangeSf        = _rngSf;
+        cmd.rangeTxPowerDbm = _rngPwr;
+        cmd.rangeReset     = reset;
+        xQueueSend(gRadioQueue, &cmd, pdMS_TO_TICKS(50));
+    }
+
+    static void refreshRangeControls() {
+        const bool isTx = (_rngMode == RangeTestMode::TX_PING);
+        if (_rngModePill && _lblRngBadge) {
+            lv_obj_set_style_bg_color(_rngModePill,
+                                      lv_color_hex(isTx ? 0x0C3B5E : 0x14532D), 0);
+            lv_obj_set_style_border_color(_rngModePill, isTx ? COL_CYAN : COL_EMERALD, 0);
+            lv_obj_set_style_text_color(_lblRngBadge, isTx ? COL_CYAN : COL_EMERALD, 0);
+            lv_label_set_text(_lblRngBadge, isTx ? "TX PING" : "RX PONG");
+        }
+        if (_btnRngMode && _lblRngModeBtn) {
+            lv_obj_set_style_border_color(_btnRngMode, isTx ? COL_CYAN : COL_EMERALD, 0);
+            lv_label_set_text(_lblRngModeBtn, isTx ? "TX" : "RX");
+        }
+        if (_lblRngSfBtn) {
+            lv_label_set_text_fmt(_lblRngSfBtn, "SF%u", static_cast<unsigned int>(_rngSf));
+        }
+        if (_lblRngPwrBtn) {
+            lv_label_set_text_fmt(_lblRngPwrBtn, "%ddB", static_cast<int>(_rngPwr));
+        }
+    }
+
+    static lv_obj_t* makeRangePillBtn(lv_obj_t* parent, lv_coord_t w,
+                                      lv_color_t bg, lv_color_t borderCol,
+                                      lv_obj_t** outLbl, const char* initText) {
+        lv_obj_t* btn = lv_btn_create(parent);
+        lv_obj_set_size(btn, w, 20);
+        lv_obj_clear_flag(btn, LV_OBJ_FLAG_SCROLLABLE);
+        clearFocusHalo(btn);
+        lv_obj_set_style_pad_all(btn, 0, 0);
+        lv_obj_set_style_radius(btn, 4, 0);
+        lv_obj_set_style_bg_color(btn, bg, 0);
+        lv_obj_set_style_bg_color(btn, COL_CARD_FOCUS, LV_STATE_FOCUSED);
+        lv_obj_set_style_bg_color(btn, COL_CARD_FOCUS, LV_STATE_FOCUS_KEY);
+        lv_obj_set_style_border_color(btn, borderCol, 0);
+        lv_obj_set_style_border_width(btn, 1, 0);
+        lv_obj_set_style_border_color(btn, lv_color_white(), LV_STATE_FOCUSED);
+        lv_obj_set_style_border_width(btn, 1, LV_STATE_FOCUSED);
+        lv_obj_set_style_border_color(btn, lv_color_white(), LV_STATE_FOCUS_KEY);
+        lv_obj_set_style_border_width(btn, 1, LV_STATE_FOCUS_KEY);
+        lv_obj_add_event_cb(btn, handleRangeEscKey, LV_EVENT_KEY, nullptr);
+
+        lv_obj_t* lbl = lv_label_create(btn);
+        lv_label_set_text(lbl, initText);
+        lv_obj_set_style_text_font(lbl, &lv_font_montserrat_10, 0);
+        lv_obj_set_style_text_color(lbl, COL_TEXT, 0);
+        lv_obj_center(lbl);
+        if (outLbl) *outLbl = lbl;
+        return btn;
+    }
+
+    static lv_obj_t* makeRangeCard(lv_obj_t* parent, const char* title, lv_color_t accent,
+                                   lv_obj_t** outRssi, lv_obj_t** outSnr) {
+        lv_obj_t* card = makeBox(parent);
+        lv_obj_set_size(card, 74, 44);
+        lv_obj_set_style_bg_color(card, COL_CARD, 0);
+        lv_obj_set_style_border_color(card, COL_BORDER, 0);
+        lv_obj_set_style_border_width(card, 1, 0);
+        lv_obj_set_style_radius(card, 6, 0);
+
+        lv_obj_t* hdr = lv_label_create(card);
+        lv_label_set_text(hdr, title);
+        lv_obj_set_style_text_font(hdr, &lv_font_montserrat_10, 0);
+        lv_obj_set_style_text_color(hdr, accent, 0);
+        lv_obj_set_pos(hdr, 5, 3);
+
+        lv_obj_t* lblRssi = lv_label_create(card);
+        lv_label_set_text(lblRssi, "--.-");
+        lv_obj_set_style_text_font(lblRssi, &lv_font_montserrat_12, 0);
+        lv_obj_set_style_text_color(lblRssi, COL_MUTED, 0);
+        lv_obj_set_pos(lblRssi, 5, 15);
+        *outRssi = lblRssi;
+
+        lv_obj_t* lblSnr = lv_label_create(card);
+        lv_label_set_text(lblSnr, "SNR --.-");
+        lv_obj_set_style_text_font(lblSnr, &lv_font_montserrat_10, 0);
+        lv_obj_set_style_text_color(lblSnr, COL_MUTED, 0);
+        lv_obj_set_pos(lblSnr, 5, 30);
+        *outSnr = lblSnr;
+
+        return card;
+    }
+
+    static void buildRangeScreen() {
+        // Top header bar (160x20)
+        lv_obj_t* bar = makeBox(_scrRange);
+        lv_obj_set_size(bar, 160, 20);
+        lv_obj_align(bar, LV_ALIGN_TOP_MID, 0, 0);
+        lv_obj_set_style_bg_color(bar, COL_SURFACE, 0);
+        lv_obj_set_style_border_color(bar, COL_BORDER, 0);
+        lv_obj_set_style_border_width(bar, 1, 0);
+        lv_obj_set_style_border_side(bar, LV_BORDER_SIDE_BOTTOM, 0);
+
+        lv_obj_t* btnBack = lv_btn_create(bar);
+        lv_obj_set_size(btnBack, 22, 16);
+        lv_obj_align(btnBack, LV_ALIGN_LEFT_MID, 3, 0);
+        clearFocusHalo(btnBack);
+        lv_obj_set_style_pad_all(btnBack, 0, 0);
+        lv_obj_set_style_radius(btnBack, 4, 0);
+        lv_obj_set_style_bg_color(btnBack, lv_color_hex(0x1E293B), 0);
+        lv_obj_set_style_bg_color(btnBack, lv_color_hex(0x243B55), LV_STATE_FOCUSED);
+        lv_obj_set_style_bg_color(btnBack, lv_color_hex(0x243B55), LV_STATE_FOCUS_KEY);
+        lv_obj_set_style_border_color(btnBack, lv_color_hex(0x334155), 0);
+        lv_obj_set_style_border_width(btnBack, 1, 0);
+        lv_obj_set_style_border_color(btnBack, COL_CYAN, LV_STATE_FOCUSED);
+        lv_obj_set_style_border_width(btnBack, 1, LV_STATE_FOCUSED);
+        lv_obj_set_style_border_color(btnBack, COL_CYAN, LV_STATE_FOCUS_KEY);
+        lv_obj_set_style_border_width(btnBack, 1, LV_STATE_FOCUS_KEY);
+        lv_obj_add_event_cb(btnBack, [](lv_event_t*) { closeRangeTest(); }, LV_EVENT_CLICKED, nullptr);
+        lv_obj_add_event_cb(btnBack, handleRangeEscKey, LV_EVENT_KEY, nullptr);
+
+        lv_obj_t* lblBack = lv_label_create(btnBack);
+        lv_label_set_text(lblBack, LV_SYMBOL_LEFT);
+        lv_obj_set_style_text_font(lblBack, &lv_font_montserrat_10, 0);
+        lv_obj_set_style_text_color(lblBack, COL_TEXT, 0);
+        lv_obj_center(lblBack);
+
+        lv_obj_t* title = lv_label_create(bar);
+        lv_label_set_text(title, "RANGE");
+        lv_obj_set_style_text_font(title, &lv_font_montserrat_12, 0);
+        lv_obj_set_style_text_color(title, COL_TEXT, 0);
+        lv_obj_align(title, LV_ALIGN_LEFT_MID, 29, 0);
+
+        _rngModePill = makeBox(bar);
+        lv_obj_set_size(_rngModePill, 54, 14);
+        lv_obj_align(_rngModePill, LV_ALIGN_RIGHT_MID, -3, 0);
+        lv_obj_set_style_bg_color(_rngModePill, lv_color_hex(0x0C3B5E), 0);
+        lv_obj_set_style_border_color(_rngModePill, COL_CYAN, 0);
+        lv_obj_set_style_border_width(_rngModePill, 1, 0);
+        lv_obj_set_style_radius(_rngModePill, 4, 0);
+
+        _lblRngBadge = lv_label_create(_rngModePill);
+        lv_label_set_text(_lblRngBadge, "TX PING");
+        lv_obj_set_style_text_font(_lblRngBadge, &lv_font_montserrat_10, 0);
+        lv_obj_set_style_text_color(_lblRngBadge, COL_CYAN, 0);
+        lv_obj_center(_lblRngBadge);
+
+        // Control pill row (152x20, y=23..43)
+        lv_obj_t* ctrlRow = makeBox(_scrRange);
+        lv_obj_set_size(ctrlRow, 152, 20);
+        lv_obj_align(ctrlRow, LV_ALIGN_TOP_MID, 0, 23);
+        lv_obj_set_style_bg_opa(ctrlRow, LV_OPA_TRANSP, 0);
+        lv_obj_set_flex_flow(ctrlRow, LV_FLEX_FLOW_ROW);
+        lv_obj_set_style_pad_column(ctrlRow, 3, 0);
+
+        _btnRngMode = makeRangePillBtn(ctrlRow, 44, COL_CARD, COL_CYAN, &_lblRngModeBtn, "TX");
+        lv_obj_add_event_cb(_btnRngMode, [](lv_event_t*) {
+            _rngMode = (_rngMode == RangeTestMode::TX_PING)
+                ? RangeTestMode::RX_PONG : RangeTestMode::TX_PING;
+            refreshRangeControls();
+            sendRangeConfig(true);
+        }, LV_EVENT_CLICKED, nullptr);
+
+        lv_obj_t* btnSf = makeRangePillBtn(ctrlRow, 34, COL_CARD, COL_BORDER, &_lblRngSfBtn, "SF9");
+        lv_obj_add_event_cb(btnSf, [](lv_event_t*) {
+            _rngSf = (_rngSf >= 9) ? 7 : (_rngSf + 1);
+            refreshRangeControls();
+            sendRangeConfig(false);
+        }, LV_EVENT_CLICKED, nullptr);
+
+        lv_obj_t* btnPwr = makeRangePillBtn(ctrlRow, 38, COL_CARD, COL_BORDER, &_lblRngPwrBtn, "14dB");
+        lv_obj_add_event_cb(btnPwr, [](lv_event_t*) {
+            _rngPwr = (_rngPwr >= 14) ? 2 : (_rngPwr + 4);
+            refreshRangeControls();
+            sendRangeConfig(false);
+        }, LV_EVENT_CLICKED, nullptr);
+
+        lv_obj_t* btnRst = makeRangePillBtn(ctrlRow, 27, lv_color_hex(0x2A1822),
+                                            lv_color_hex(0x7F1D1D), nullptr, "RST");
+        lv_obj_add_event_cb(btnRst, [](lv_event_t*) {
+            sendRangeConfig(true);
+        }, LV_EVENT_CLICKED, nullptr);
+
+        // Two telemetry cards (152x44, y=47..91)
+        lv_obj_t* cardRow = makeBox(_scrRange);
+        lv_obj_set_size(cardRow, 152, 44);
+        lv_obj_align(cardRow, LV_ALIGN_TOP_MID, 0, 47);
+        lv_obj_set_style_bg_opa(cardRow, LV_OPA_TRANSP, 0);
+        lv_obj_set_flex_flow(cardRow, LV_FLEX_FLOW_ROW);
+        lv_obj_set_style_pad_column(cardRow, 4, 0);
+
+        makeRangeCard(cardRow, "LOCAL dBm", COL_CYAN, &_lblRngLocalRssi, &_lblRngLocalSnr);
+        makeRangeCard(cardRow, "PEER dBm", COL_AMBER, &_lblRngPeerRssi, &_lblRngPeerSnr);
+
+        // Signal bar + RTT status row (152x14, y=95..109)
+        lv_obj_t* sigRow = makeBox(_scrRange);
+        lv_obj_set_size(sigRow, 152, 14);
+        lv_obj_align(sigRow, LV_ALIGN_TOP_MID, 0, 95);
+        lv_obj_set_style_bg_opa(sigRow, LV_OPA_TRANSP, 0);
+
+        lv_obj_t* sigShell = makeBox(sigRow);
+        lv_obj_set_size(sigShell, 84, 8);
+        lv_obj_align(sigShell, LV_ALIGN_LEFT_MID, 0, 0);
+        lv_obj_set_style_bg_color(sigShell, COL_CARD, 0);
+        lv_obj_set_style_border_color(sigShell, COL_BORDER, 0);
+        lv_obj_set_style_border_width(sigShell, 1, 0);
+        lv_obj_set_style_radius(sigShell, 3, 0);
+
+        _rngSigFill = makeBox(sigShell);
+        lv_obj_set_size(_rngSigFill, 0, 4);
+        lv_obj_set_pos(_rngSigFill, 1, 1);
+        lv_obj_set_style_bg_color(_rngSigFill, COL_EMERALD, 0);
+        lv_obj_set_style_radius(_rngSigFill, 2, 0);
+
+        _lblRngRtt = lv_label_create(sigRow);
+        lv_label_set_text(_lblRngRtt, "Ready");
+        lv_obj_set_style_text_font(_lblRngRtt, &lv_font_montserrat_10, 0);
+        lv_obj_set_style_text_color(_lblRngRtt, COL_MUTED, 0);
+        lv_obj_align(_lblRngRtt, LV_ALIGN_RIGHT_MID, 0, 0);
+
+        // Footer (160x16, y=112..128)
+        lv_obj_t* foot = makeBox(_scrRange);
+        lv_obj_set_size(foot, 160, 16);
+        lv_obj_align(foot, LV_ALIGN_BOTTOM_MID, 0, 0);
+        lv_obj_set_style_bg_color(foot, COL_FOOTER, 0);
+        lv_obj_set_style_border_color(foot, COL_BORDER, 0);
+        lv_obj_set_style_border_width(foot, 1, 0);
+        lv_obj_set_style_border_side(foot, LV_BORDER_SIDE_TOP, 0);
+
+        _lblRngStats = lv_label_create(foot);
+        lv_label_set_text(_lblRngStats, "OK 0/0 L:0%");
+        lv_obj_set_style_text_font(_lblRngStats, &lv_font_montserrat_10, 0);
+        lv_obj_set_style_text_color(_lblRngStats, COL_EMERALD, 0);
+        lv_obj_align(_lblRngStats, LV_ALIGN_LEFT_MID, 5, 0);
+
+        lv_obj_t* lblExit = lv_label_create(foot);
+        lv_label_set_text(lblExit, "BK Exit");
+        lv_obj_set_style_text_font(lblExit, &lv_font_montserrat_10, 0);
+        lv_obj_set_style_text_color(lblExit, COL_MUTED, 0);
+        lv_obj_align(lblExit, LV_ALIGN_RIGHT_MID, -5, 0);
+
+        lv_group_add_obj(_grpRange, _btnRngMode);
+        lv_group_add_obj(_grpRange, btnSf);
+        lv_group_add_obj(_grpRange, btnPwr);
+        lv_group_add_obj(_grpRange, btnRst);
+        lv_group_add_obj(_grpRange, btnBack);
+    }
+
+    static void openRangeTest() {
+        _rngMode = RangeTestMode::TX_PING;
+        _rngSf   = 9;
+        _rngPwr  = 14;
+        refreshRangeControls();
+
+        RangeStats initSt{};
+        initSt.mode       = _rngMode;
+        initSt.sf         = _rngSf;
+        initSt.txPowerDbm = _rngPwr;
+        onRangeUpdate(initSt);
+
+        lv_scr_load(_scrRange);
+        if (DisplayAndKeypad::keypadIndev) {
+            lv_indev_set_group(DisplayAndKeypad::keypadIndev, _grpRange);
+        }
+        lv_group_focus_obj(_btnRngMode);
+        sendRangeConfig(true);
+    }
+
+    static void closeRangeTest() {
+        RadioCmd cmd{};
+        cmd.type      = RadioCmdType::RANGE_CONFIG;
+        cmd.rangeMode = RangeTestMode::OFF;
+        xQueueSend(gRadioQueue, &cmd, pdMS_TO_TICKS(50));
+        showHome();
     }
 };

@@ -132,6 +132,10 @@ static void uiPowerTask(void* /*param*/) {
                     ChatterAppUI::addOrUpdatePeer(evt.peerUid, evt.nickname, evt.success);
                     break;
 
+                case UiEventType::RANGE_UPDATE:
+                    ChatterAppUI::onRangeUpdate(evt.range);
+                    break;
+
                 case UiEventType::KEYPAD_ACTIVITY:
                     break;
             }

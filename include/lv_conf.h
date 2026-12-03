@@ -13,7 +13,7 @@
 #define LV_COLOR_16_SWAP   1
 
 #define LV_MEM_CUSTOM      0
-#define LV_MEM_SIZE        (28U * 1024U)
+#define LV_MEM_SIZE        (40U * 1024U)
 
 /* Event-driven refresh & keypad polling caps */
 #define LV_DISP_DEF_REFR_PERIOD   50
