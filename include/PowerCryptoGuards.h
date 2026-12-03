@@ -59,6 +59,48 @@ public:
         if (_cpuBoostLock) esp_pm_lock_release(_cpuBoostLock);
     }
 
+    static void holdCliNoSleep(uint32_t durationMs) {
+        if (!_cliNoSleepLock) {
+            esp_pm_lock_create(ESP_PM_NO_LIGHT_SLEEP, 0, "cli_nosleep", &_cliNoSleepLock);
+        }
+        if (!_cliApbLock) {
+            esp_pm_lock_create(ESP_PM_APB_FREQ_MAX, 0, "cli_apb", &_cliApbLock);
+        }
+        uint32_t newUntil = millis() + durationMs;
+        if (!_cliNoSleepHeld) {
+            if (_cliNoSleepLock) esp_pm_lock_acquire(_cliNoSleepLock);
+            if (_cliApbLock)     esp_pm_lock_acquire(_cliApbLock);
+            _cliNoSleepHeld    = true;
+            _cliNoSleepUntilMs = newUntil;
+        } else if (static_cast<int32_t>(newUntil - _cliNoSleepUntilMs) > 0) {
+            _cliNoSleepUntilMs = newUntil;
+        }
+    }
+
+    static bool isCliNoSleepHeld() { return _cliNoSleepHeld; }
+
+    static void serviceCliNoSleep() {
+        if (_cliNoSleepHeld &&
+            static_cast<int32_t>(millis() - _cliNoSleepUntilMs) >= 0) {
+            if (_cliApbLock)     esp_pm_lock_release(_cliApbLock);
+            if (_cliNoSleepLock) esp_pm_lock_release(_cliNoSleepLock);
+            _cliNoSleepHeld = false;
+        }
+    }
+
+    static void setRadioNoSleep(bool active) {
+        if (!_radioNoSleepLock) {
+            esp_pm_lock_create(ESP_PM_NO_LIGHT_SLEEP, 0, "radio_active", &_radioNoSleepLock);
+        }
+        if (active && !_radioNoSleepHeld) {
+            if (_radioNoSleepLock) esp_pm_lock_acquire(_radioNoSleepLock);
+            _radioNoSleepHeld = true;
+        } else if (!active && _radioNoSleepHeld) {
+            if (_radioNoSleepLock) esp_pm_lock_release(_radioNoSleepLock);
+            _radioNoSleepHeld = false;
+        }
+    }
+
     // Thread-safe cryptographic random bytes from the boot-seeded CTR-DRBG
     static bool fillHardwareRandom(uint8_t* buf, size_t len) {
         if (!_drbgReady || !_rngMutex || !buf || len == 0) return false;
@@ -78,11 +120,17 @@ public:
     }
 
 private:
-    static inline SemaphoreHandle_t        _rngMutex     = nullptr;
-    static inline esp_pm_lock_handle_t     _cpuBoostLock = nullptr;
+    static inline SemaphoreHandle_t        _rngMutex         = nullptr;
+    static inline esp_pm_lock_handle_t     _cpuBoostLock     = nullptr;
+    static inline esp_pm_lock_handle_t     _cliNoSleepLock   = nullptr;
+    static inline esp_pm_lock_handle_t     _cliApbLock       = nullptr;
+    static inline esp_pm_lock_handle_t     _radioNoSleepLock = nullptr;
+    static inline bool                     _cliNoSleepHeld   = false;
+    static inline bool                     _radioNoSleepHeld = false;
+    static inline uint32_t                 _cliNoSleepUntilMs = 0;
     static inline mbedtls_entropy_context  _entropy{};
     static inline mbedtls_ctr_drbg_context _drbg{};
-    static inline bool                     _drbgReady    = false;
+    static inline bool                     _drbgReady        = false;
 };
 
 // Scoped RAII helper: ramps to 240 MHz for asymmetric crypto (race-to-sleep),

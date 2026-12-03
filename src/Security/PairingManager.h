@@ -164,7 +164,7 @@ public:
     }
 
 private:
-    static constexpr uint32_t TIMEOUT_MS = 45000;
+    static constexpr uint32_t TIMEOUT_MS = 90000;
 
     uint64_t      _myUid = 0;
     PeerKeyStore* _store = nullptr;
@@ -395,14 +395,12 @@ private:
         bool saved = _store->savePeer(savedUid, rec);
         if (saved) _store->registerPeerInIndex(savedUid);
         reset();
-        _state = saved ? State::PAIRED : State::FAILED;
         if (_onDone) _onDone(savedUid, saved);
     }
 
     void fail() {
         uint64_t failedUid = _peerUid;
         reset();
-        _state = State::FAILED;
         if (_onDone) _onDone(failedUid, false);
     }
 };

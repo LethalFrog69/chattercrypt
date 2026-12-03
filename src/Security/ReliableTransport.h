@@ -142,6 +142,7 @@ private:
     DeliveryCbFn    _onStatus;
     TxState         _tx;
     RxSlot          _rxSlots[RX_SLOTS];
+    uint8_t         _reasmBuf[MAX_MSG_LEN]{};
 
     bool transmitCurrentChunk() {
         const size_t offset   = _tx.currentChunk * CHUNK_DATA_MAX;
@@ -208,21 +209,21 @@ private:
 
         const uint8_t fullMask = static_cast<uint8_t>((1u << slot->totalChunks) - 1u);
         if (slot->receivedMask == fullMask) {
-            uint8_t fullMsg[MAX_MSG_LEN];
             size_t total = 0;
             for (uint8_t i = 0; i < slot->totalChunks; i++) {
-                memcpy(fullMsg + total, slot->chunks[i], slot->chunkLens[i]);
+                memcpy(_reasmBuf + total, slot->chunks[i], slot->chunkLens[i]);
                 total += slot->chunkLens[i];
             }
             recordCompleted(senderUid, hdr.msgId);
             *slot = RxSlot{};
 
-            if (_onRx) _onRx(senderUid, hdr.msgId, fullMsg, total);
-            memset(fullMsg, 0, sizeof(fullMsg));
+            if (_onRx) _onRx(senderUid, hdr.msgId, _reasmBuf, total);
+            memset(_reasmBuf, 0, sizeof(_reasmBuf));
         }
     }
 
     void sendAck(uint64_t peerUid, uint32_t msgId, uint8_t chunkIdx, uint8_t totalChunks) {
+        vTaskDelay(pdMS_TO_TICKS(35));
         TransportHeader ack{};
         ack.subType     = SUB_CHUNK_ACK;
         ack.msgId       = msgId;

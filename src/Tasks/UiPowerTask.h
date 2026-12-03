@@ -84,15 +84,145 @@ static int readBatteryPercent(const BatteryMonitorState& st) {
 }
 } // namespace
 
+static uint16_t shortUid16(uint64_t uid) {
+    return static_cast<uint16_t>((uid >> 32) & 0xFFFF);
+}
+
+static void handleSerialLine(const char* rawLine) {
+    String line(rawLine);
+    line.trim();
+    if (line.length() == 0) return;
+
+    if (line.equalsIgnoreCase("help")) {
+        Serial.println("[CLI] Commands: help | pin <digits> | beacon | peers | pair [4hex] | sas yes|no | send <text>");
+        return;
+    }
+
+    if (line.startsWith("pin ")) {
+        String p = line.substring(4);
+        p.trim();
+        if (p.length() < 6 || p.length() >= sizeof(RadioCmd::pin)) {
+            Serial.println("[CLI] ERR: PIN must be 6-15 digits");
+            return;
+        }
+        RadioCmd cmd{};
+        cmd.type = RadioCmdType::UNLOCK_WITH_PIN;
+        strncpy(cmd.pin, p.c_str(), sizeof(cmd.pin) - 1);
+        xQueueSend(gRadioQueue, &cmd, pdMS_TO_TICKS(50));
+        Serial.println("[CLI] PIN unlock requested");
+        return;
+    }
+
+    if (line.equalsIgnoreCase("beacon")) {
+        RadioCmd cmd{};
+        cmd.type = RadioCmdType::SEND_BEACON;
+        xQueueSend(gRadioQueue, &cmd, pdMS_TO_TICKS(50));
+        return;
+    }
+
+    if (line.equalsIgnoreCase("peers")) {
+        ChatterAppUI::printPeersToSerial();
+        return;
+    }
+
+    if (line.equalsIgnoreCase("pair") || line.startsWith("pair ")) {
+        uint16_t sid = 0;
+        if (line.length() > 5) {
+            sid = static_cast<uint16_t>(strtoul(line.substring(5).c_str(), nullptr, 16));
+        }
+        uint64_t uid = ChatterAppUI::findPeerUid(sid);
+        if (uid == 0) {
+            Serial.println("[CLI] ERR: No peer found (run beacon first)");
+            return;
+        }
+        RadioCmd cmd{};
+        cmd.type    = RadioCmdType::START_PAIRING;
+        cmd.peerUid = uid;
+        xQueueSend(gRadioQueue, &cmd, pdMS_TO_TICKS(50));
+        Serial.printf("[CLI] Pairing started with %04X\n", static_cast<unsigned int>(shortUid16(uid)));
+        return;
+    }
+
+    if (line.equalsIgnoreCase("sas yes") || line.equalsIgnoreCase("sas no")) {
+        bool accept = line.equalsIgnoreCase("sas yes");
+        SasDialog::close();
+        RadioCmd cmd{};
+        cmd.type        = RadioCmdType::CONFIRM_SAS;
+        cmd.sasAccepted = accept;
+        xQueueSend(gRadioQueue, &cmd, pdMS_TO_TICKS(50));
+        Serial.printf("[CLI] SAS %s\n", accept ? "ACCEPTED" : "REJECTED");
+        return;
+    }
+
+    if (line.startsWith("send ")) {
+        String text = line.substring(5);
+        uint64_t uid = ChatterAppUI::findPeerUid(0);
+        if (uid == 0) {
+            Serial.println("[CLI] ERR: No paired peer selected");
+            return;
+        }
+        if (text.length() == 0 || text.length() > MAX_APP_MSG_LEN) {
+            Serial.println("[CLI] ERR: Message empty or too long");
+            return;
+        }
+        uint32_t msgId = esp_random();
+        if (msgId == 0) msgId = 1;
+        RadioCmd cmd{};
+        cmd.type    = RadioCmdType::SEND_MESSAGE;
+        cmd.peerUid = uid;
+        cmd.msgId   = msgId;
+        cmd.len     = static_cast<uint16_t>(text.length());
+        memcpy(cmd.payload, text.c_str(), cmd.len);
+        if (xQueueSend(gRadioQueue, &cmd, pdMS_TO_TICKS(50)) == pdTRUE) {
+            Serial.printf("[CLI] TX queued to %04X id=%08lX\n",
+                          static_cast<unsigned int>(shortUid16(uid)),
+                          static_cast<unsigned long>(msgId));
+        }
+        return;
+    }
+
+    Serial.println("[CLI] Unknown command (try 'help')");
+}
+
+static void pollSerialConsole() {
+    static char   buf[256];
+    static size_t pos = 0;
+
+    if (Serial.available() > 0) {
+        PowerCryptoGuards::holdCliNoSleep(180000);
+    }
+
+    while (Serial.available() > 0) {
+        int c = Serial.read();
+        if (c < 0) break;
+        if (c == '\r') continue;
+        if (c == '\n') {
+            buf[pos] = '\0';
+            pos = 0;
+            handleSerialLine(buf);
+            Serial.flush();
+        } else if (pos + 1 < sizeof(buf)) {
+            buf[pos++] = static_cast<char>(c);
+        }
+    }
+
+    PowerCryptoGuards::serviceCliNoSleep();
+}
+
 static void uiPowerTask(void* /*param*/) {
     bool     displayAwake    = true;
     uint32_t lastActivityMs  = millis();
     uint32_t lastBatteryMs   = 0;
     const BatteryMonitorState batState = initBatteryMonitor();
 
-    UiEvent evt{};
+    Serial.setRxFIFOFull(1);
+    Serial.println("[CLI] Ready (type 'help')");
+    Serial.flush();
+
+    static UiEvent evt{};
     for (;;) {
         bool uiDirty = false;
+        pollSerialConsole();
 
         // 1. Drain all pending Core 0 events
         while (xQueueReceive(gUiQueue, &evt, 0) == pdTRUE) {
@@ -105,30 +235,50 @@ static void uiPowerTask(void* /*param*/) {
 
             switch (evt.type) {
                 case UiEventType::SHOW_SAS:
+                    Serial.printf("[CLI] SAS %04X CODE=%03lu %03lu\n",
+                                  static_cast<unsigned int>(shortUid16(evt.peerUid)),
+                                  static_cast<unsigned long>(evt.sasCode / 1000),
+                                  static_cast<unsigned long>(evt.sasCode % 1000));
                     ChatterAppUI::showSasPrompt(evt.peerUid, evt.sasCode);
                     break;
 
                 case UiEventType::MSG_RECEIVED:
+                    Serial.printf("[CLI] RX from %04X: %.*s\n",
+                                  static_cast<unsigned int>(shortUid16(evt.peerUid)),
+                                  static_cast<int>(evt.len),
+                                  reinterpret_cast<const char*>(evt.payload));
                     ChatterAppUI::onIncomingMessage(evt.peerUid, evt.payload, evt.len);
                     break;
 
                 case UiEventType::MSG_DELIVERY_STATUS:
+                    Serial.printf("[CLI] TX id=%08lX %s\n",
+                                  static_cast<unsigned long>(evt.msgId),
+                                  evt.success ? "DELIVERED" : "FAILED");
                     ChatterAppUI::onDeliveryStatus(evt.msgId, evt.success);
                     break;
 
                 case UiEventType::PAIR_RESULT:
+                    Serial.printf("[CLI] PAIR %04X %s\n",
+                                  static_cast<unsigned int>(shortUid16(evt.peerUid)),
+                                  evt.success ? "SUCCESS" : "FAILED");
                     ChatterAppUI::onPairResult(evt.peerUid, evt.success);
                     break;
 
                 case UiEventType::PIN_STATUS:
+                    Serial.printf("[CLI] PIN %s\n", evt.success ? "UNLOCKED" : "FAILED");
                     ChatterAppUI::onPinResult(evt.success);
                     break;
 
                 case UiEventType::DISCOVERY_STATE:
+                    Serial.printf("[CLI] DISCOVERY %s\n", evt.success ? "OPEN (60s)" : "CLOSED");
                     ChatterAppUI::onDiscoveryState(evt.success);
                     break;
 
                 case UiEventType::PEER_DISCOVERED:
+                    Serial.printf("[CLI] PEER %04X %s %s\n",
+                                  static_cast<unsigned int>(shortUid16(evt.peerUid)),
+                                  evt.nickname,
+                                  evt.success ? "(PAIRED)" : "(NEW)");
                     ChatterAppUI::addOrUpdatePeer(evt.peerUid, evt.nickname, evt.success);
                     break;
 
@@ -139,6 +289,7 @@ static void uiPowerTask(void* /*param*/) {
                 case UiEventType::KEYPAD_ACTIVITY:
                     break;
             }
+            Serial.flush();
         }
 
         // 2. Poll 74HC165 keypad & route to T9 if composer is focused
@@ -178,7 +329,7 @@ static void uiPowerTask(void* /*param*/) {
         }
 
         // 5. Event-driven LVGL refresh & optimal FreeRTOS sleep timeout
-        TickType_t sleepTicks = pdMS_TO_TICKS(150);
+        TickType_t sleepTicks = pdMS_TO_TICKS(PowerCryptoGuards::isCliNoSleepHeld() ? 50 : 150);
         if (displayAwake) {
             uint32_t nextMs = lv_timer_handler();
             if (nextMs == LV_NO_TIMER_READY || nextMs > IDLE_POLL_CAP_MS) {
@@ -186,7 +337,9 @@ static void uiPowerTask(void* /*param*/) {
             }
             uint32_t t9Ms = T9Keypad::msUntilCommit();
             if (t9Ms > 0 && t9Ms < nextMs) nextMs = t9Ms;
-            sleepTicks = pdMS_TO_TICKS(uiDirty ? 10 : nextMs);
+            uint32_t awakeMs = uiDirty ? 10 : nextMs;
+            if (PowerCryptoGuards::isCliNoSleepHeld() && awakeMs > 50) awakeMs = 50;
+            sleepTicks = pdMS_TO_TICKS(awakeMs);
         }
 
         if (xQueuePeek(gUiQueue, &evt, sleepTicks) == pdTRUE) {

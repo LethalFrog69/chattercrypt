@@ -280,6 +280,30 @@ public:
         }
     }
 
+    static uint64_t findPeerUid(uint16_t shortId = 0) {
+        if (shortId != 0) {
+            for (const auto& p : _peers) {
+                if (shortUid(p.uid) == shortId) return p.uid;
+            }
+            return 0;
+        }
+        if (_activePeerUid != 0) return _activePeerUid;
+        for (auto it = _peers.rbegin(); it != _peers.rend(); ++it) {
+            if (it->paired) return it->uid;
+        }
+        return _peers.empty() ? 0 : _peers.back().uid;
+    }
+
+    static void printPeersToSerial() {
+        Serial.printf("[CLI] Peers (%u):\n", static_cast<unsigned int>(_peers.size()));
+        for (const auto& p : _peers) {
+            Serial.printf("  %04X | %s | %s\n",
+                          static_cast<unsigned int>(shortUid(p.uid)),
+                          p.label.c_str(),
+                          p.paired ? "PAIRED" : "DISCOVERED");
+        }
+    }
+
 private:
     // Modern Dark Vault Palette
     static inline const lv_color_t COL_BG         = lv_color_hex(0x090D16);

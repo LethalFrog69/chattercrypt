@@ -1,5 +1,6 @@
 #include <Arduino.h>
 #include <driver/gpio.h>
+#include <driver/uart.h>
 #include <esp_pm.h>
 #include <esp_sleep.h>
 #include "AppEvents.h"
@@ -14,28 +15,46 @@ QueueHandle_t gRadioQueue = nullptr;
 QueueHandle_t gUiQueue    = nullptr;
 
 static void initPowerManagement() {
-    // Allow LLCC68 DIO1 interrupt pin to wake ESP32 from automatic light sleep
+    // Allow LLCC68 DIO1 interrupt to wake ESP32 from automatic light sleep
     gpio_wakeup_enable(static_cast<gpio_num_t>(BoardPins::LORA_DIO1), GPIO_INTR_HIGH_LEVEL);
     esp_sleep_enable_gpio_wakeup();
 
+    // Keep UART0 glitch-free for 8 s on boot (auto-releases for portable battery sleep)
+    PowerCryptoGuards::holdCliNoSleep(8000);
+
     esp_pm_config_esp32_t pm_cfg = {
         .max_freq_mhz       = 240,
-        .min_freq_mhz       = 40,
+        .min_freq_mhz       = 80,
         .light_sleep_enable = true
     };
     ESP_ERROR_CHECK(esp_pm_configure(&pm_cfg));
 }
 
 void setup() {
-    Serial.begin(115200);
-
     PowerCryptoGuards::initEarlyBoot();
     initPowerManagement();
 
+    Serial.begin(115200, SERIAL_8N1, 3, 1);
+    {
+        uart_config_t ucfg{};
+        ucfg.baud_rate           = 115200;
+        ucfg.data_bits           = UART_DATA_8_BITS;
+        ucfg.parity              = UART_PARITY_DISABLE;
+        ucfg.stop_bits           = UART_STOP_BITS_1;
+        ucfg.flow_ctrl           = UART_HW_FLOWCTRL_DISABLE;
+        ucfg.rx_flow_ctrl_thresh = 122;
+        ucfg.source_clk          = UART_SCLK_REF_TICK;
+        uart_param_config(UART_NUM_0, &ucfg);
+    }
+    Serial.setRxFIFOFull(1);
+    uart_set_wakeup_threshold(UART_NUM_0, 3);
+    esp_sleep_enable_uart_wakeup(UART_NUM_0);
+
     DisplayAndKeypad::init();
     Serial.printf("\n[Chatter2] Boot UID:%04X HWRev:%u\n",
-                  (unsigned int)(ESP.getEfuseMac() & 0xFFFF),
+                  static_cast<unsigned int>((ESP.getEfuseMac() >> 32) & 0xFFFF),
                   DisplayAndKeypad::hwRev);
+    Serial.flush();
     ChatterAppUI::init(ESP.getEfuseMac());
 
     // Queue depth 4 keeps both 796-byte queues under ~6.5 KB RAM total
@@ -45,7 +64,7 @@ void setup() {
     xTaskCreatePinnedToCore(
         radioCryptoTask,
         "RadioCrypto",
-        8192,
+        12288,
         nullptr,
         2,
         nullptr,
@@ -55,7 +74,7 @@ void setup() {
     xTaskCreatePinnedToCore(
         uiPowerTask,
         "UiPower",
-        8192,
+        12288,
         nullptr,
         1,
         nullptr,

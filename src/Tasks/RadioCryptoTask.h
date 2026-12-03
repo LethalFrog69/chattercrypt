@@ -44,6 +44,9 @@ static uint8_t           gMyIdPub[32]{};
 static std::unordered_map<uint64_t, PeerRecord> gPeerCache;
 static uint32_t gDiscoveryWindowUntilMs = 0;
 static uint32_t gLastSigVerifyMs        = 0;
+static constexpr uint32_t BEACON_INTERVAL_MIN_MS    = 4500;
+static constexpr uint32_t BEACON_INTERVAL_JITTER_MS = 1500;
+static uint32_t           gNextBeaconMs             = 0;
 
 // Integrated Range Test state (wire-compatible with tools/range_test)
 static constexpr uint8_t kRangeBenchKey[32] = {
@@ -108,8 +111,10 @@ static bool transmitRaw(const uint8_t* data, size_t len) {
     gRadio->standby();
 
     bool channelClear = false;
+    int  lastCad      = RADIOLIB_ERR_UNKNOWN;
     for (uint8_t attempt = 0; attempt < LBT_MAX_RETRIES; attempt++) {
         int cadState = gRadio->scanChannel();
+        lastCad = cadState;
 
         if (cadState == RADIOLIB_CHANNEL_FREE) {
             channelClear = true;
@@ -123,17 +128,38 @@ static bool transmitRaw(const uint8_t* data, size_t len) {
             vTaskDelay(pdMS_TO_TICKS(backoffMs));
             continue;
         }
+
+        // Unexpected CAD driver error: do not silently drop outgoing packets
+        channelClear = true;
         break;
     }
 
-    int txState = RADIOLIB_ERR_TX_TIMEOUT;
-    if (channelClear) {
-        txState = gRadio->transmit(const_cast<uint8_t*>(data), len);
+    if (!channelClear) {
+        gRadio->standby();
     }
+    int txState = gRadio->transmit(const_cast<uint8_t*>(data), len);
 
     gRadio->setDio1Action(onLoraDio1);
-    gRadio->startReceive();
-    return (channelClear && txState == RADIOLIB_ERR_NONE);
+    int rxSt = gRadio->startReceive();
+    Serial.printf("[Radio] TX type=0x%02X len=%u cad=%d tx=%d rx=%d dio1=%d\n",
+                  (len > 0) ? data[0] : 0,
+                  static_cast<unsigned int>(len),
+                  lastCad,
+                  txState,
+                  rxSt,
+                  digitalRead(BoardPins::LORA_DIO1));
+    return (txState == RADIOLIB_ERR_NONE);
+}
+
+static void sendDiscoveryBeacon() {
+    char nick[16];
+    snprintf(nick, sizeof(nick), "Chatter-%04X",
+             static_cast<unsigned int>((ESP.getEfuseMac() >> 32) & 0xFFFF));
+    DiscoveryBeacon::BeaconPacket pkt{};
+    DiscoveryBeacon::buildSigned(ESP.getEfuseMac(), nick,
+                                 gMyIdPriv, gMyIdPub, pkt);
+    transmitRaw(reinterpret_cast<const uint8_t*>(&pkt), sizeof(pkt));
+    gNextBeaconMs = millis() + BEACON_INTERVAL_MIN_MS + (esp_random() % BEACON_INTERVAL_JITTER_MS);
 }
 
 static bool sendRangeSealed(const RangePingPayload& plain) {
@@ -175,6 +201,8 @@ static void applyLoraModulation(uint8_t sf, int8_t txPowerDbm) {
     gRadio->standby();
     gRadio->setSpreadingFactor(sf);
     gRadio->setOutputPower(txPowerDbm);
+    gRadio->setCurrentLimit(140.0f);
+    gRadio->forceLDRO(true);
     gRadio->setDio1Action(onLoraDio1);
     gRadio->startReceive();
 }
@@ -284,21 +312,47 @@ static bool sendEncryptedFrame(uint64_t peerUid, const uint8_t* plain, size_t le
 
 static void handleIncomingLora() {
     if (!gRadio) return;
+    uint16_t irq = gRadio->getIrqStatus();
+    if ((irq & (RADIOLIB_SX126X_IRQ_RX_DONE | RADIOLIB_SX126X_IRQ_CRC_ERR | RADIOLIB_SX126X_IRQ_HEADER_ERR)) == 0) {
+        if (irq != 0) {
+            Serial.printf("[Radio] IRQ=0x%04X (non-RX)\n", static_cast<unsigned int>(irq));
+            gRadio->startReceive();
+        }
+        return;
+    }
+
     uint8_t buf[ChatterCrypto::MAX_LORA];
     size_t len = gRadio->getPacketLength();
     if (len < 2 || len > sizeof(buf)) {
+        Serial.printf("[Radio] RX badlen=%u irq=0x%04X\n",
+                      static_cast<unsigned int>(len),
+                      static_cast<unsigned int>(irq));
         gRadio->startReceive();
         return;
     }
 
     int state = gRadio->readData(buf, len);
-    float rxRssi = (state == RADIOLIB_ERR_NONE) ? gRadio->getRSSI() : 0.0f;
-    float rxSnr  = (state == RADIOLIB_ERR_NONE) ? gRadio->getSNR()  : 0.0f;
+    float rxRssi = gRadio->getRSSI();
+    float rxSnr  = gRadio->getSNR();
     gRadio->startReceive();
-    if (state != RADIOLIB_ERR_NONE) return;
+    if (state != RADIOLIB_ERR_NONE) {
+        Serial.printf("[Radio] RX err=%d len=%u irq=0x%04X rssi=%.1f snr=%.1f\n",
+                      state,
+                      static_cast<unsigned int>(len),
+                      static_cast<unsigned int>(irq),
+                      rxRssi,
+                      rxSnr);
+        return;
+    }
+
+    Serial.printf("[Radio] RX type=0x%02X len=%u rssi=%.1f snr=%.1f\n",
+                  buf[0], static_cast<unsigned int>(len), rxRssi, rxSnr);
 
     // Ignore all RF traffic until user unlocks device with PIN
-    if (!gKeyStore.isUnlocked()) return;
+    if (!gKeyStore.isUnlocked()) {
+        Serial.println("[Radio] RX drop: locked");
+        return;
+    }
 
     // 0. Integrated ChaCha20-Poly1305 Range Test Ping/Pong frames
     if (gRangeMode != RangeTestMode::OFF && len == sizeof(RangeSealedFrame)) {
@@ -349,13 +403,23 @@ static void handleIncomingLora() {
 
     // 1. Signed Discovery Beacons (0xA0) — gated by 60s user discovery window + rate limit
     if (type == DiscoveryBeacon::PKT_BEACON) {
-        if (!isDiscoveryWindowOpen()) return;
+        if (!isDiscoveryWindowOpen()) {
+            Serial.println("[Radio] Beacon ignored (discovery closed)");
+            return;
+        }
         uint32_t now = millis();
-        if (now - gLastSigVerifyMs < SIG_VERIFY_MIN_INTERVAL) return;
+        if (gLastSigVerifyMs != 0 && (now - gLastSigVerifyMs) < SIG_VERIFY_MIN_INTERVAL) {
+            Serial.println("[Radio] Beacon ignored (rate limit)");
+            return;
+        }
         gLastSigVerifyMs = now;
 
         DiscoveryBeacon::BeaconPacket pkt{};
-        if (DiscoveryBeacon::verify(buf, len, pkt) && pkt.senderUid != ESP.getEfuseMac()) {
+        if (!DiscoveryBeacon::verify(buf, len, pkt)) {
+            Serial.println("[Radio] Beacon verify failed");
+            return;
+        }
+        if (pkt.senderUid != ESP.getEfuseMac()) {
             UiEvent evt{};
             evt.type    = UiEventType::PEER_DISCOVERED;
             evt.peerUid = pkt.senderUid;
@@ -367,15 +431,19 @@ static void handleIncomingLora() {
 
     // 2. Pairing Handshake Frames (0xA1..0xA4)
     if (type >= PairingManager::PAIR_HELLO && type <= PairingManager::PAIR_ABORT) {
-        // Reject unsolicited PAIR_HELLO unless user explicitly opened the 60s window
         if (type == PairingManager::PAIR_HELLO &&
-            gPairing.getState() == PairingManager::State::IDLE &&
-            !isDiscoveryWindowOpen()) {
-            return;
+            gPairing.getState() == PairingManager::State::IDLE) {
+            if (!isDiscoveryWindowOpen()) {
+                Serial.println("[Radio] PAIR_HELLO ignored (discovery closed)");
+                return;
+            }
+            uint32_t now = millis();
+            if (gLastSigVerifyMs != 0 && (now - gLastSigVerifyMs) < SIG_VERIFY_MIN_INTERVAL) {
+                Serial.println("[Radio] PAIR_HELLO ignored (rate limit)");
+                return;
+            }
+            gLastSigVerifyMs = now;
         }
-        uint32_t now = millis();
-        if (now - gLastSigVerifyMs < SIG_VERIFY_MIN_INTERVAL) return;
-        gLastSigVerifyMs = now;
 
         gPairing.onPacketReceived(buf, len);
         return;
@@ -487,10 +555,15 @@ static void initLoraRadio() {
     if (gRadio) {
         Serial.printf("[Radio] Init OK (%s %s, %.1f MHz)\n",
                       driverName, clkName, LORA_FREQ_MHZ);
+        Serial.flush();
+        gRadio->setCurrentLimit(140.0f);
+        gRadio->forceLDRO(true);
+        gRadio->setRxBoostedGainMode(true);
         gRadio->setDio1Action(onLoraDio1);
         gRadio->startReceive();
     } else {
         Serial.printf("[Radio] Init FAIL (state=%d)\n", state);
+        Serial.flush();
     }
 }
 
@@ -502,7 +575,8 @@ static void radioCryptoTask(void* /*param*/) {
         sendEncryptedFrame,
         [](uint64_t senderUid, uint32_t msgId, const uint8_t* data, size_t len) {
             EncryptedChatStore::appendMessage(senderUid, false, data, len);
-            UiEvent evt{};
+            static UiEvent evt{};
+            evt = UiEvent{};
             evt.type    = UiEventType::MSG_RECEIVED;
             evt.peerUid = senderUid;
             evt.msgId   = msgId;
@@ -521,31 +595,59 @@ static void radioCryptoTask(void* /*param*/) {
     );
 
     bool wasDiscoveryOpen = false;
-    RadioCmd cmd{};
+    static RadioCmd cmd{};
 
     for (;;) {
+        if (gRadio && digitalRead(BoardPins::LORA_DIO1) == HIGH) {
+            handleIncomingLora();
+        }
+
+        if (isDiscoveryWindowOpen() &&
+            gNextBeaconMs != 0 &&
+            gPairing.getState() == PairingManager::State::IDLE &&
+            gRangeMode == RangeTestMode::OFF &&
+            static_cast<int32_t>(millis() - gNextBeaconMs) >= 0) {
+            sendDiscoveryBeacon();
+        }
+
         uint32_t transportMs = gTransport.nextTimeoutMs();
         uint32_t pairMs      = (gPairing.getState() == PairingManager::State::IDLE) ? 0 : 1000;
         uint32_t rangeMs     = nextRangeTimeoutMs();
         uint32_t discMs      = 0;
+        uint32_t beaconMs    = 0;
 
         bool discOpen = isDiscoveryWindowOpen();
         if (discOpen) {
             uint32_t rem = gDiscoveryWindowUntilMs - millis();
             discMs = (rem == 0) ? 1 : rem;
+            if (gNextBeaconMs != 0 &&
+                gPairing.getState() == PairingManager::State::IDLE &&
+                gRangeMode == RangeTestMode::OFF) {
+                int32_t bRem = static_cast<int32_t>(gNextBeaconMs - millis());
+                beaconMs = (bRem <= 0) ? 1 : static_cast<uint32_t>(bRem);
+            }
         } else if (wasDiscoveryOpen) {
-            wasDiscoveryOpen = false;
+            wasDiscoveryOpen        = false;
             gDiscoveryWindowUntilMs = 0;
+            gNextBeaconMs           = 0;
             UiEvent evt{};
             evt.type    = UiEventType::DISCOVERY_STATE;
             evt.success = false;
             xQueueSend(gUiQueue, &evt, pdMS_TO_TICKS(50));
         }
 
+        bool radioActive = discOpen ||
+                           (gPairing.getState() != PairingManager::State::IDLE) ||
+                           (transportMs > 0) ||
+                           (gRangeMode != RangeTestMode::OFF);
+        PowerCryptoGuards::setRadioNoSleep(radioActive);
+
         uint32_t waitMs = transportMs;
-        if (pairMs > 0 && (waitMs == 0 || pairMs < waitMs)) waitMs = pairMs;
-        if (rangeMs > 0 && (waitMs == 0 || rangeMs < waitMs)) waitMs = rangeMs;
-        if (discMs > 0 && (waitMs == 0 || discMs < waitMs)) waitMs = discMs;
+        if (pairMs   > 0 && (waitMs == 0 || pairMs   < waitMs)) waitMs = pairMs;
+        if (rangeMs  > 0 && (waitMs == 0 || rangeMs  < waitMs)) waitMs = rangeMs;
+        if (discMs   > 0 && (waitMs == 0 || discMs   < waitMs)) waitMs = discMs;
+        if (beaconMs > 0 && (waitMs == 0 || beaconMs < waitMs)) waitMs = beaconMs;
+        if (gKeyStore.isUnlocked() && (waitMs == 0 || waitMs > 250)) waitMs = 250;
 
         TickType_t waitTicks = (waitMs == 0) ? portMAX_DELAY : pdMS_TO_TICKS(waitMs);
 
@@ -616,7 +718,8 @@ static void radioCryptoTask(void* /*param*/) {
                     if (!gKeyStore.isUnlocked()) break;
                     uint32_t dur = (cmd.durationMs > 0) ? cmd.durationMs : DEFAULT_PAIR_WINDOW_MS;
                     gDiscoveryWindowUntilMs = millis() + dur;
-                    wasDiscoveryOpen = true;
+                    gNextBeaconMs           = 0;
+                    wasDiscoveryOpen        = true;
 
                     UiEvent evt{};
                     evt.type    = UiEventType::DISCOVERY_STATE;
@@ -636,13 +739,7 @@ static void radioCryptoTask(void* /*param*/) {
                     dEvt.success = true;
                     xQueueSend(gUiQueue, &dEvt, pdMS_TO_TICKS(50));
 
-                    char nick[16];
-                    snprintf(nick, sizeof(nick), "Chatter-%04X",
-                             (unsigned int)((ESP.getEfuseMac() >> 32) & 0xFFFF));
-                    DiscoveryBeacon::BeaconPacket pkt{};
-                    DiscoveryBeacon::buildSigned(ESP.getEfuseMac(), nick,
-                                                 gMyIdPriv, gMyIdPub, pkt);
-                    transmitRaw(reinterpret_cast<const uint8_t*>(&pkt), sizeof(pkt));
+                    sendDiscoveryBeacon();
                     break;
                 }
 
