@@ -188,6 +188,9 @@ static void applyRadioConfig() {
     }
 
     if (activeRadio != nullptr && gRadioState == RADIOLIB_ERR_NONE) {
+        activeRadio->setCurrentLimit(140.0f);
+        activeRadio->forceLDRO(true);
+        activeRadio->setRxBoostedGainMode(true);
         activeRadio->setDio1Action(onDio1);
         activeRadio->startReceive();
     }
