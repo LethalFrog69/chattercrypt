@@ -1,0 +1,501 @@
+#pragma once
+
+#include <Arduino.h>
+#include <SPI.h>
+#include <RadioLib.h>
+#include <unordered_map>
+#include "AppEvents.h"
+#include "BoardPins.h"
+#include "../Security/ChatterCrypto.h"
+#include "../Security/PeerKeyStore.h"
+#include "../Security/PairingManager.h"
+#include "../Security/DiscoveryBeacon.h"
+#include "../Security/ReliableTransport.h"
+#include "../Storage/EncryptedChatStore.h"
+
+static constexpr uint8_t  PKT_ENCRYPTED_CHAT      = 0xB1;
+static constexpr uint32_t COUNTER_STRIDE          = 32;
+static constexpr uint32_t DEFAULT_PAIR_WINDOW_MS  = 60000; // 60 s user-enabled discovery/pair window
+static constexpr uint32_t SIG_VERIFY_MIN_INTERVAL = 1000;  // Max 1 Ed25519 verify/sec against DoS
+
+static constexpr uint8_t  LBT_MAX_RETRIES         = 5;
+static constexpr uint32_t LBT_BACKOFF_MIN_MS      = 60;
+static constexpr uint32_t LBT_BACKOFF_MAX_MS      = 320;
+
+static SPIClass gLoraSpi(HSPI);
+static Module   gLoraMod(
+    BoardPins::LORA_CS,
+    BoardPins::LORA_DIO1,
+    (BoardPins::LORA_RST < 0) ? RADIOLIB_NC : static_cast<uint32_t>(BoardPins::LORA_RST),
+    BoardPins::LORA_BUSY,
+    gLoraSpi
+);
+static LLCC68            gRadioLlcc(&gLoraMod);
+static SX1262            gRadioSx(&gLoraMod);
+static SX1262*           gRadio = nullptr;
+static PeerKeyStore      gKeyStore;
+static PairingManager    gPairing;
+static ReliableTransport gTransport;
+static uint8_t           gMyIdPriv[32]{};
+static uint8_t           gMyIdPub[32]{};
+
+// RAM cache of active peers so we only write to NVS at epoch/stride boundaries
+static std::unordered_map<uint64_t, PeerRecord> gPeerCache;
+static uint32_t gDiscoveryWindowUntilMs = 0;
+static uint32_t gLastSigVerifyMs        = 0;
+
+static bool isDiscoveryWindowOpen() {
+    if (gDiscoveryWindowUntilMs == 0) return false;
+    return static_cast<int32_t>(gDiscoveryWindowUntilMs - millis()) > 0;
+}
+
+static bool getCachedPeer(uint64_t peerUid, PeerRecord& outPeer) {
+    auto it = gPeerCache.find(peerUid);
+    if (it != gPeerCache.end()) {
+        outPeer = it->second;
+        return true;
+    }
+    if (gKeyStore.loadPeer(peerUid, outPeer) && outPeer.verified) {
+        gPeerCache[peerUid] = outPeer;
+        return true;
+    }
+    return false;
+}
+
+static void IRAM_ATTR onLoraDio1() {
+    BaseType_t woken = pdFALSE;
+    RadioCmd cmd{};
+    cmd.type = RadioCmdType::DIO1_RX_IRQ;
+    xQueueSendFromISR(gRadioQueue, &cmd, &woken);
+    if (woken) portYIELD_FROM_ISR();
+}
+
+// Listen-Before-Talk using LLCC68 hardware Channel Activity Detection (CAD)
+static bool transmitRaw(const uint8_t* data, size_t len) {
+    if (!gRadio) return false;
+    gRadio->clearDio1Action();
+    gRadio->standby();
+
+    bool channelClear = false;
+    for (uint8_t attempt = 0; attempt < LBT_MAX_RETRIES; attempt++) {
+        int cadState = gRadio->scanChannel();
+
+        if (cadState == RADIOLIB_CHANNEL_FREE) {
+            channelClear = true;
+            break;
+        }
+
+        if (cadState == RADIOLIB_LORA_DETECTED) {
+            uint32_t span = (LBT_BACKOFF_MAX_MS - LBT_BACKOFF_MIN_MS) + (attempt * 40U);
+            uint32_t backoffMs = LBT_BACKOFF_MIN_MS + (esp_random() % span);
+            gRadio->standby();
+            vTaskDelay(pdMS_TO_TICKS(backoffMs));
+            continue;
+        }
+        break;
+    }
+
+    int txState = RADIOLIB_ERR_TX_TIMEOUT;
+    if (channelClear) {
+        txState = gRadio->transmit(const_cast<uint8_t*>(data), len);
+    }
+
+    gRadio->setDio1Action(onLoraDio1);
+    gRadio->startReceive();
+    return (channelClear && txState == RADIOLIB_ERR_NONE);
+}
+
+static bool sendEncryptedFrame(uint64_t peerUid, const uint8_t* plain, size_t len) {
+    PeerRecord peer{};
+    if (!getCachedPeer(peerUid, peer)) return false;
+
+    const uint32_t ctr = peer.txCounter;
+    peer.txCounter = ctr + 1;
+
+    uint8_t msgKey[ChatterCrypto::KEY_SIZE];
+    uint8_t newChainKey[ChatterCrypto::KEY_SIZE];
+    uint32_t newEpoch = peer.txEpoch;
+
+    if (!ChatterCrypto::deriveMessageKeyForCounter(
+            peer.txChainKey, peer.txEpoch, ctr,
+            msgKey, newChainKey, &newEpoch)) {
+        return false;
+    }
+
+    bool nvsDirty = false;
+    if (newEpoch > peer.txEpoch) {
+        memcpy(peer.txChainKey, newChainKey, ChatterCrypto::KEY_SIZE);
+        peer.txEpoch = newEpoch;
+        nvsDirty = true;
+    }
+    memset(newChainKey, 0, sizeof(newChainKey));
+
+    // Monotonic stride persistence: txPersistedLimit ONLY ever moves forward
+    if (peer.txCounter >= peer.txPersistedLimit) {
+        peer.txPersistedLimit = peer.txCounter + COUNTER_STRIDE;
+        nvsDirty = true;
+    }
+
+    gPeerCache[peerUid] = peer;
+    if (nvsDirty) {
+        gKeyStore.savePeer(peerUid, peer);
+    }
+
+    uint8_t frame[ChatterCrypto::MAX_LORA];
+    frame[0] = PKT_ENCRYPTED_CHAT;
+    size_t sealedLen = 0;
+
+    bool ok = ChatterCrypto::sealPacket(msgKey, ESP.getEfuseMac(), peerUid,
+                                        ctr, plain, len, frame + 1, &sealedLen);
+    memset(msgKey, 0, sizeof(msgKey));
+    if (!ok) return false;
+
+    return transmitRaw(frame, sealedLen + 1);
+}
+
+static void handleIncomingLora() {
+    if (!gRadio) return;
+    uint8_t buf[ChatterCrypto::MAX_LORA];
+    size_t len = gRadio->getPacketLength();
+    if (len < 2 || len > sizeof(buf)) {
+        gRadio->startReceive();
+        return;
+    }
+
+    int state = gRadio->readData(buf, len);
+    gRadio->startReceive();
+    if (state != RADIOLIB_ERR_NONE) return;
+
+    // Ignore all RF traffic until user unlocks device with PIN
+    if (!gKeyStore.isUnlocked()) return;
+
+    const uint8_t type = buf[0];
+
+    // 1. Signed Discovery Beacons (0xA0) — gated by 60s user discovery window + rate limit
+    if (type == DiscoveryBeacon::PKT_BEACON) {
+        if (!isDiscoveryWindowOpen()) return;
+        uint32_t now = millis();
+        if (now - gLastSigVerifyMs < SIG_VERIFY_MIN_INTERVAL) return;
+        gLastSigVerifyMs = now;
+
+        DiscoveryBeacon::BeaconPacket pkt{};
+        if (DiscoveryBeacon::verify(buf, len, pkt) && pkt.senderUid != ESP.getEfuseMac()) {
+            UiEvent evt{};
+            evt.type    = UiEventType::PEER_DISCOVERED;
+            evt.peerUid = pkt.senderUid;
+            strncpy(evt.nickname, pkt.nickname, sizeof(evt.nickname) - 1);
+            xQueueSend(gUiQueue, &evt, pdMS_TO_TICKS(50));
+        }
+        return;
+    }
+
+    // 2. Pairing Handshake Frames (0xA1..0xA4)
+    if (type >= PairingManager::PAIR_HELLO && type <= PairingManager::PAIR_ABORT) {
+        // Reject unsolicited PAIR_HELLO unless user explicitly opened the 60s window
+        if (type == PairingManager::PAIR_HELLO &&
+            gPairing.getState() == PairingManager::State::IDLE &&
+            !isDiscoveryWindowOpen()) {
+            return;
+        }
+        uint32_t now = millis();
+        if (now - gLastSigVerifyMs < SIG_VERIFY_MIN_INTERVAL) return;
+        gLastSigVerifyMs = now;
+
+        gPairing.onPacketReceived(buf, len);
+        return;
+    }
+
+    // 3. Encrypted Chat Chunks & ACKs (0xB1)
+    if (type == PKT_ENCRYPTED_CHAT && len >= 1 + ChatterCrypto::OVERHEAD) {
+        uint64_t senderUid = 0;
+        memcpy(&senderUid, buf + 1, sizeof(senderUid));
+
+        PeerRecord peer{};
+        if (!getCachedPeer(senderUid, peer)) return;
+
+        // Peek incoming counter before deriving epoch key
+        uint32_t incomingCtr = 0;
+        memcpy(&incomingCtr, buf + 1 + 16, sizeof(incomingCtr));
+        if (incomingCtr <= peer.rxCounter) return;
+
+        uint8_t msgKey[ChatterCrypto::KEY_SIZE];
+        uint8_t newRxChainKey[ChatterCrypto::KEY_SIZE];
+        uint32_t newRxEpoch = peer.rxEpoch;
+
+        if (!ChatterCrypto::deriveMessageKeyForCounter(
+                peer.rxChainKey, peer.rxEpoch, incomingCtr,
+                msgKey, newRxChainKey, &newRxEpoch)) {
+            return;
+        }
+
+        ChatterCrypto::PacketHeader hdr{};
+        uint8_t plainBuf[ChatterCrypto::MAX_LORA];
+        size_t  plainLen = 0;
+
+        bool valid = ChatterCrypto::openPacket(msgKey, peer.rxCounter,
+                                               buf + 1, len - 1,
+                                               &hdr, plainBuf, &plainLen);
+        memset(msgKey, 0, sizeof(msgKey));
+        if (!valid || hdr.recipientUid != ESP.getEfuseMac()) {
+            memset(newRxChainKey, 0, sizeof(newRxChainKey));
+            return;
+        }
+
+        bool nvsDirty = false;
+        if (newRxEpoch > peer.rxEpoch) {
+            memcpy(peer.rxChainKey, newRxChainKey, ChatterCrypto::KEY_SIZE);
+            peer.rxEpoch = newRxEpoch;
+            nvsDirty = true;
+        }
+        memset(newRxChainKey, 0, sizeof(newRxChainKey));
+
+        // Persist rxCounter every COUNTER_STRIDE packets or on epoch advance
+        if ((hdr.msgCounter - peer.rxCounter) >= COUNTER_STRIDE ||
+            (hdr.msgCounter % COUNTER_STRIDE) == 0) {
+            nvsDirty = true;
+        }
+        peer.rxCounter = hdr.msgCounter;
+        gPeerCache[senderUid] = peer;
+
+        if (nvsDirty) {
+            gKeyStore.savePeer(senderUid, peer);
+        }
+
+        gTransport.onDecryptedPayload(senderUid, plainBuf, plainLen);
+        memset(plainBuf, 0, plainLen);
+    }
+}
+
+static void initLoraRadio() {
+    pinMode(BoardPins::LORA_CS, OUTPUT);
+    digitalWrite(BoardPins::LORA_CS, HIGH);
+    pinMode(BoardPins::LORA_BUSY, INPUT);
+    gLoraSpi.begin(BoardPins::LORA_SCLK, BoardPins::LORA_MISO,
+                   BoardPins::LORA_MOSI, -1);
+
+    const char* driverName = "LLCC68";
+    const char* clkName    = "XTAL 0.0V";
+    gRadio = nullptr;
+
+    int state = gRadioLlcc.begin(
+        LORA_FREQ_MHZ, 125.0f, 9, 7,
+        RADIOLIB_SX126X_SYNC_WORD_PRIVATE, 14, 8, 0.0f, false
+    );
+    if (state == RADIOLIB_ERR_NONE) {
+        gRadio = &gRadioLlcc;
+    } else if (state == RADIOLIB_ERR_CHIP_NOT_FOUND) {
+        driverName = "SX1262/61";
+        state = gRadioSx.begin(
+            LORA_FREQ_MHZ, 125.0f, 9, 7,
+            RADIOLIB_SX126X_SYNC_WORD_PRIVATE, 14, 8, 0.0f, false
+        );
+        if (state == RADIOLIB_ERR_NONE) {
+            gRadio = &gRadioSx;
+        } else if (state != RADIOLIB_ERR_CHIP_NOT_FOUND) {
+            clkName = "TCXO 1.8V";
+            state = gRadioSx.begin(
+                LORA_FREQ_MHZ, 125.0f, 9, 7,
+                RADIOLIB_SX126X_SYNC_WORD_PRIVATE, 14, 8, 1.8f, false
+            );
+            if (state == RADIOLIB_ERR_NONE) gRadio = &gRadioSx;
+        }
+    } else {
+        clkName = "TCXO 1.8V";
+        state = gRadioLlcc.begin(
+            LORA_FREQ_MHZ, 125.0f, 9, 7,
+            RADIOLIB_SX126X_SYNC_WORD_PRIVATE, 14, 8, 1.8f, false
+        );
+        if (state == RADIOLIB_ERR_NONE) gRadio = &gRadioLlcc;
+    }
+
+    if (gRadio) {
+        Serial.printf("[Radio] Init OK (%s %s, %.1f MHz)\n",
+                      driverName, clkName, LORA_FREQ_MHZ);
+        gRadio->setDio1Action(onLoraDio1);
+        gRadio->startReceive();
+    } else {
+        Serial.printf("[Radio] Init FAIL (state=%d)\n", state);
+    }
+}
+
+static void radioCryptoTask(void* /*param*/) {
+    // Initialize LLCC68 / SX1262 on HSPI (868 MHz, BW 125 kHz, SF9, CR 4/7, +14 dBm)
+    initLoraRadio();
+
+    gTransport.begin(
+        sendEncryptedFrame,
+        [](uint64_t senderUid, uint32_t msgId, const uint8_t* data, size_t len) {
+            EncryptedChatStore::appendMessage(senderUid, false, data, len);
+            UiEvent evt{};
+            evt.type    = UiEventType::MSG_RECEIVED;
+            evt.peerUid = senderUid;
+            evt.msgId   = msgId;
+            evt.len     = static_cast<uint16_t>(len);
+            memcpy(evt.payload, data, len);
+            xQueueSend(gUiQueue, &evt, pdMS_TO_TICKS(50));
+        },
+        [](uint64_t peerUid, uint32_t msgId, bool delivered) {
+            UiEvent evt{};
+            evt.type    = UiEventType::MSG_DELIVERY_STATUS;
+            evt.peerUid = peerUid;
+            evt.msgId   = msgId;
+            evt.success = delivered;
+            xQueueSend(gUiQueue, &evt, pdMS_TO_TICKS(50));
+        }
+    );
+
+    bool wasDiscoveryOpen = false;
+    RadioCmd cmd{};
+
+    for (;;) {
+        uint32_t transportMs = gTransport.nextTimeoutMs();
+        uint32_t pairMs      = (gPairing.getState() == PairingManager::State::IDLE) ? 0 : 1000;
+        uint32_t discMs      = 0;
+
+        bool discOpen = isDiscoveryWindowOpen();
+        if (discOpen) {
+            uint32_t rem = gDiscoveryWindowUntilMs - millis();
+            discMs = (rem == 0) ? 1 : rem;
+        } else if (wasDiscoveryOpen) {
+            wasDiscoveryOpen = false;
+            gDiscoveryWindowUntilMs = 0;
+            UiEvent evt{};
+            evt.type    = UiEventType::DISCOVERY_STATE;
+            evt.success = false;
+            xQueueSend(gUiQueue, &evt, pdMS_TO_TICKS(50));
+        }
+
+        uint32_t waitMs = transportMs;
+        if (pairMs > 0 && (waitMs == 0 || pairMs < waitMs)) waitMs = pairMs;
+        if (discMs > 0 && (waitMs == 0 || discMs < waitMs)) waitMs = discMs;
+
+        TickType_t waitTicks = (waitMs == 0) ? portMAX_DELAY : pdMS_TO_TICKS(waitMs);
+
+        if (xQueueReceive(gRadioQueue, &cmd, waitTicks) == pdTRUE) {
+            switch (cmd.type) {
+                case RadioCmdType::DIO1_RX_IRQ:
+                    handleIncomingLora();
+                    break;
+
+                case RadioCmdType::UNLOCK_WITH_PIN: {
+                    bool ok = gKeyStore.unlockWithPin(cmd.pin, gMyIdPriv, gMyIdPub);
+                    memset(cmd.pin, 0, sizeof(cmd.pin));
+
+                    if (ok) {
+                        uint8_t storageKey[32];
+                        gKeyStore.deriveStorageKey(gMyIdPriv, storageKey);
+                        EncryptedChatStore::beginWithKey(storageKey);
+                        memset(storageKey, 0, sizeof(storageKey));
+
+                        gPairing.begin(
+                            ESP.getEfuseMac(),
+                            &gKeyStore,
+                            gMyIdPriv,
+                            gMyIdPub,
+                            transmitRaw,
+                            [](uint64_t peerUid, uint32_t sasCode) {
+                                UiEvent evt{};
+                                evt.type    = UiEventType::SHOW_SAS;
+                                evt.peerUid = peerUid;
+                                evt.sasCode = sasCode;
+                                xQueueSend(gUiQueue, &evt, pdMS_TO_TICKS(50));
+                            },
+                            [](uint64_t peerUid, bool success) {
+                                if (success) {
+                                    // Refresh RAM cache with newly paired peer record
+                                    PeerRecord fresh{};
+                                    if (gKeyStore.loadPeer(peerUid, fresh)) {
+                                        gPeerCache[peerUid] = fresh;
+                                    }
+                                    gDiscoveryWindowUntilMs = 0;
+                                }
+                                UiEvent evt{};
+                                evt.type    = UiEventType::PAIR_RESULT;
+                                evt.peerUid = peerUid;
+                                evt.success = success;
+                                xQueueSend(gUiQueue, &evt, pdMS_TO_TICKS(50));
+                            }
+                        );
+
+                        // Preload saved peers into UI list
+                        for (uint64_t uid : gKeyStore.listSavedPeers()) {
+                            UiEvent pEvt{};
+                            pEvt.type    = UiEventType::PEER_DISCOVERED;
+                            pEvt.peerUid = uid;
+                            pEvt.success = true; // Already paired & verified
+                            xQueueSend(gUiQueue, &pEvt, pdMS_TO_TICKS(50));
+                        }
+                    }
+
+                    UiEvent evt{};
+                    evt.type    = UiEventType::PIN_STATUS;
+                    evt.success = ok;
+                    xQueueSend(gUiQueue, &evt, pdMS_TO_TICKS(50));
+                    break;
+                }
+
+                case RadioCmdType::SET_DISCOVERY_WINDOW: {
+                    if (!gKeyStore.isUnlocked()) break;
+                    uint32_t dur = (cmd.durationMs > 0) ? cmd.durationMs : DEFAULT_PAIR_WINDOW_MS;
+                    gDiscoveryWindowUntilMs = millis() + dur;
+                    wasDiscoveryOpen = true;
+
+                    UiEvent evt{};
+                    evt.type    = UiEventType::DISCOVERY_STATE;
+                    evt.success = true;
+                    xQueueSend(gUiQueue, &evt, pdMS_TO_TICKS(50));
+                    break;
+                }
+
+                case RadioCmdType::SEND_BEACON: {
+                    if (!gKeyStore.isUnlocked()) break;
+                    // Automatically open the 60s discovery/pairing window when broadcasting
+                    gDiscoveryWindowUntilMs = millis() + DEFAULT_PAIR_WINDOW_MS;
+                    wasDiscoveryOpen = true;
+
+                    UiEvent dEvt{};
+                    dEvt.type    = UiEventType::DISCOVERY_STATE;
+                    dEvt.success = true;
+                    xQueueSend(gUiQueue, &dEvt, pdMS_TO_TICKS(50));
+
+                    char nick[16];
+                    snprintf(nick, sizeof(nick), "Chatter-%04X",
+                             (unsigned int)((ESP.getEfuseMac() >> 32) & 0xFFFF));
+                    DiscoveryBeacon::BeaconPacket pkt{};
+                    DiscoveryBeacon::buildSigned(ESP.getEfuseMac(), nick,
+                                                 gMyIdPriv, gMyIdPub, pkt);
+                    transmitRaw(reinterpret_cast<const uint8_t*>(&pkt), sizeof(pkt));
+                    break;
+                }
+
+                case RadioCmdType::START_PAIRING:
+                    if (!gKeyStore.isUnlocked()) break;
+                    gDiscoveryWindowUntilMs = millis() + DEFAULT_PAIR_WINDOW_MS;
+                    wasDiscoveryOpen = true;
+                    gPairing.startPairing(cmd.peerUid);
+                    break;
+
+                case RadioCmdType::CONFIRM_SAS:
+                    if (!gKeyStore.isUnlocked()) break;
+                    gPairing.confirmSas(cmd.sasAccepted);
+                    break;
+
+                case RadioCmdType::SEND_MESSAGE:
+                    if (!gKeyStore.isUnlocked()) break;
+                    EncryptedChatStore::appendMessage(cmd.peerUid, true, cmd.payload, cmd.len);
+                    if (!gTransport.sendMessage(cmd.peerUid, cmd.msgId, cmd.payload, cmd.len)) {
+                        UiEvent evt{};
+                        evt.type    = UiEventType::MSG_DELIVERY_STATUS;
+                        evt.peerUid = cmd.peerUid;
+                        evt.msgId   = cmd.msgId;
+                        evt.success = false;
+                        xQueueSend(gUiQueue, &evt, pdMS_TO_TICKS(50));
+                    }
+                    break;
+            }
+        }
+
+        gTransport.update();
+        gPairing.update();
+    }
+}

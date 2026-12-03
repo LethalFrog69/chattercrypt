@@ -1,0 +1,53 @@
+#pragma once
+
+#include <Arduino.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/queue.h>
+
+static constexpr size_t MAX_APP_MSG_LEN = 796; // 4 chunks x 199 bytes
+
+enum class RadioCmdType : uint8_t {
+    DIO1_RX_IRQ,
+    UNLOCK_WITH_PIN,     // Derives RAM KEK via PBKDF2-HMAC-SHA256 & unlocks NVS/LittleFS
+    SEND_MESSAGE,
+    START_PAIRING,
+    CONFIRM_SAS,
+    SEND_BEACON,
+    SET_DISCOVERY_WINDOW // Enables/extends 60-second window for 0xA0 beacons & 0xA1 pairing
+};
+
+struct RadioCmd {
+    RadioCmdType type;
+    uint64_t     peerUid;
+    uint32_t     msgId;
+    uint32_t     durationMs;
+    bool         sasAccepted;
+    char         pin[16];
+    uint16_t     len;
+    uint8_t      payload[MAX_APP_MSG_LEN];
+};
+
+enum class UiEventType : uint8_t {
+    KEYPAD_ACTIVITY,
+    PIN_STATUS,          // Reports whether PIN setup/unlock succeeded (success = true)
+    DISCOVERY_STATE,     // Reports whether 60s discovery/pairing window is active
+    MSG_RECEIVED,
+    MSG_DELIVERY_STATUS,
+    SHOW_SAS,
+    PAIR_RESULT,
+    PEER_DISCOVERED
+};
+
+struct UiEvent {
+    UiEventType type;
+    uint64_t    peerUid;
+    uint32_t    msgId;
+    uint32_t    sasCode;
+    bool        success;
+    char        nickname[16];
+    uint16_t    len;
+    uint8_t     payload[MAX_APP_MSG_LEN];
+};
+
+extern QueueHandle_t gRadioQueue;
+extern QueueHandle_t gUiQueue;

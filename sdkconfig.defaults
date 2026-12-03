@@ -1,0 +1,21 @@
+# Required for Arduino-ESP32 running as an ESP-IDF component in PlatformIO
+CONFIG_AUTOSTART_ARDUINO=y
+CONFIG_FREERTOS_HZ=1000
+
+# Automatic Dynamic Frequency Scaling (40-240 MHz) + Tickless Light Sleep
+CONFIG_PM_ENABLE=y
+CONFIG_FREERTOS_USE_TICKLESS_IDLE=y
+CONFIG_PM_DFS_INIT_AUTO=y
+
+# Keep ESP32 hardware crypto peripherals active
+CONFIG_MBEDTLS_HARDWARE_SHA=y
+CONFIG_MBEDTLS_HARDWARE_AES=y
+
+# Disable Bluetooth to save RAM and idle battery draw
+CONFIG_BT_ENABLED=n
+
+# 4MB Flash & custom partition table (matches partitions.csv)
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+CONFIG_ESPTOOLPY_FLASHSIZE="4MB"
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
