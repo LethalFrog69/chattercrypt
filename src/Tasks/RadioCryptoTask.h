@@ -225,6 +225,16 @@ static void emitRangeUpdate() {
     xQueueSend(gUiQueue, &evt, pdMS_TO_TICKS(50));
 }
 
+static void emitLinkQuality(uint64_t peerUid, float rssi, float snr) {
+    static UiEvent evt{};
+    evt = UiEvent{};
+    evt.type    = UiEventType::LINK_QUALITY;
+    evt.peerUid = peerUid;
+    evt.rssi10  = static_cast<int16_t>(roundf(rssi * 10.0f));
+    evt.snr10   = static_cast<int16_t>(roundf(snr  * 10.0f));
+    xQueueSend(gUiQueue, &evt, pdMS_TO_TICKS(50));
+}
+
 static uint32_t nextRangeTimeoutMs() {
     if (gRangeMode != RangeTestMode::TX_PING) return 0;
     const uint32_t now = millis();
@@ -431,6 +441,7 @@ static void handleIncomingLora() {
             evt.peerUid = pkt.senderUid;
             strncpy(evt.nickname, pkt.nickname, sizeof(evt.nickname) - 1);
             xQueueSend(gUiQueue, &evt, pdMS_TO_TICKS(50));
+            emitLinkQuality(pkt.senderUid, rxRssi, rxSnr);
         }
         return;
     }
@@ -514,6 +525,7 @@ static void handleIncomingLora() {
 
         gTransport.onDecryptedPayload(senderUid, plainBuf, plainLen);
         memset(plainBuf, 0, plainLen);
+        emitLinkQuality(senderUid, rxRssi, rxSnr);
     }
 }
 

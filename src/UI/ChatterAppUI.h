@@ -18,6 +18,10 @@ public:
         uint64_t    uid;
         std::string label;
         bool        paired;
+        bool        hasLink    = false;
+        int16_t     lastRssi10 = 0;
+        int16_t     lastSnr10  = 0;
+        lv_obj_t*   subLbl     = nullptr;
     };
 
     static void init(uint64_t myUid) {
@@ -86,22 +90,8 @@ public:
     }
 
     static void onDiscoveryState(bool active) {
-        auto updatePill = [active](lv_obj_t* pill, lv_obj_t* lbl) {
-            if (!pill || !lbl) return;
-            if (active) {
-                lv_obj_set_style_bg_color(pill, lv_color_hex(0x78350F), 0);
-                lv_obj_set_style_border_color(pill, COL_AMBER, 0);
-                lv_obj_set_style_text_color(lbl, COL_AMBER, 0);
-                lv_label_set_text(lbl, "PAIR");
-            } else {
-                lv_obj_set_style_bg_color(pill, lv_color_hex(0x1E293B), 0);
-                lv_obj_set_style_border_color(pill, lv_color_hex(0x334155), 0);
-                lv_obj_set_style_text_color(lbl, COL_CYAN, 0);
-                lv_label_set_text(lbl, "868");
-            }
-        };
-        updatePill(_rfPill, _lblRfPill);
-        updatePill(_peersRfPill, _lblPeersRfPill);
+        _discoveryActive = active;
+        refreshRfPills();
         if (active) {
             char msg[32];
             snprintf(msg, sizeof(msg), "Pair Window: %us",
@@ -109,6 +99,36 @@ public:
             setStatusToast(msg, COL_AMBER);
         } else {
             setStatusToast("Pair Window Closed", COL_MUTED);
+        }
+    }
+
+    static void onLinkQuality(uint64_t peerUid, int16_t rssi10, int16_t snr10) {
+        _hasGlobalLink     = true;
+        _lastGlobalRssi10  = rssi10;
+        _lastGlobalSnr10   = snr10;
+        refreshRfPills();
+
+        for (auto& p : _peers) {
+            if (p.uid == peerUid) {
+                p.hasLink    = true;
+                p.lastRssi10 = rssi10;
+                p.lastSnr10  = snr10;
+                if (p.subLbl) {
+                    char buf[28];
+                    formatPeerSub(p, buf, sizeof(buf));
+                    lv_label_set_text(p.subLbl, buf);
+                    lv_obj_set_style_text_color(
+                        p.subLbl,
+                        p.paired ? linkColor(p.lastRssi10) : COL_AMBER,
+                        0
+                    );
+                }
+                break;
+            }
+        }
+
+        if (peerUid == _activePeerUid) {
+            updateChatLinkMeter(true, rssi10);
         }
     }
 
@@ -387,9 +407,15 @@ private:
 
     static inline lv_obj_t*   _peerDot         = nullptr;
     static inline lv_obj_t*   _lblChatTitle    = nullptr;
+    static inline lv_obj_t*   _chatBars[4]{};
     static inline lv_obj_t*   _lblT9Mode       = nullptr;
     static inline lv_obj_t*   _chatHistory     = nullptr;
     static inline lv_obj_t*   _taComposer      = nullptr;
+
+    static inline bool        _discoveryActive   = false;
+    static inline bool        _hasGlobalLink     = false;
+    static inline int16_t     _lastGlobalRssi10  = 0;
+    static inline int16_t     _lastGlobalSnr10   = 0;
 
     static inline RangeTestMode _rngMode       = RangeTestMode::TX_PING;
     static inline uint8_t       _rngSf         = 9;
@@ -415,6 +441,69 @@ private:
         const char* sign = (val10 < 0) ? "-" : (showPlus && val10 > 0 ? "+" : "");
         int absVal = (val10 < 0) ? -static_cast<int>(val10) : static_cast<int>(val10);
         snprintf(out, n, "%s%d.%d", sign, absVal / 10, absVal % 10);
+    }
+
+    static lv_color_t linkColor(int16_t rssi10) {
+        if (rssi10 >= -850) return COL_EMERALD;
+        if (rssi10 >= -1050) return COL_AMBER;
+        return COL_CORAL;
+    }
+
+    static int linkBars(int16_t rssi10) {
+        if (rssi10 >= -750) return 4;
+        if (rssi10 >= -900) return 3;
+        if (rssi10 >= -1050) return 2;
+        return 1;
+    }
+
+    static void formatPeerSub(const PeerEntry& peer, char* out, size_t n) {
+        if (peer.paired && peer.hasLink) {
+            char snrBuf[12];
+            formatTenths(snrBuf, sizeof(snrBuf), peer.lastSnr10, true);
+            snprintf(out, n, "%ddB SNR %s",
+                     static_cast<int>(peer.lastRssi10 / 10), snrBuf);
+        } else {
+            snprintf(out, n, "%s", peer.paired ? "E2EE Verified" : "Tap OK to Pair");
+        }
+    }
+
+    static void refreshRfPills() {
+        auto updatePill = [](lv_obj_t* pill, lv_obj_t* lbl) {
+            if (!pill || !lbl) return;
+            if (_discoveryActive) {
+                lv_obj_set_style_bg_color(pill, lv_color_hex(0x78350F), 0);
+                lv_obj_set_style_border_color(pill, COL_AMBER, 0);
+                lv_obj_set_style_text_color(lbl, COL_AMBER, 0);
+                lv_label_set_text(lbl, "PAIR");
+            } else if (_hasGlobalLink) {
+                lv_color_t col = linkColor(_lastGlobalRssi10);
+                lv_obj_set_style_bg_color(pill, lv_color_hex(0x1E293B), 0);
+                lv_obj_set_style_border_color(pill, col, 0);
+                lv_obj_set_style_text_color(lbl, col, 0);
+                lv_label_set_text_fmt(lbl, "%ddB",
+                                      static_cast<int>(_lastGlobalRssi10 / 10));
+            } else {
+                lv_obj_set_style_bg_color(pill, lv_color_hex(0x1E293B), 0);
+                lv_obj_set_style_border_color(pill, lv_color_hex(0x334155), 0);
+                lv_obj_set_style_text_color(lbl, COL_CYAN, 0);
+                lv_label_set_text(lbl, "868");
+            }
+        };
+        updatePill(_rfPill, _lblRfPill);
+        updatePill(_peersRfPill, _lblPeersRfPill);
+    }
+
+    static void updateChatLinkMeter(bool hasLink, int16_t rssi10) {
+        int lit = hasLink ? linkBars(rssi10) : 0;
+        lv_color_t col = linkColor(rssi10);
+        for (int b = 0; b < 4; b++) {
+            if (!_chatBars[b]) continue;
+            lv_obj_set_style_bg_color(
+                _chatBars[b],
+                (b < lit) ? col : lv_color_hex(0x1E293B),
+                0
+            );
+        }
     }
 
     static uint16_t shortUid(uint64_t uid) {
@@ -754,10 +843,10 @@ private:
         lv_obj_set_style_text_color(lblId, COL_TEXT, 0);
         lv_obj_align(lblId, LV_ALIGN_LEFT_MID, 14, 0);
 
-        // Center RF pill (868 / PAIR)
+        // Center RF pill (868 / PAIR / live RSSI)
         _rfPill = makeBox(bar);
-        lv_obj_set_size(_rfPill, 34, 14);
-        lv_obj_align(_rfPill, LV_ALIGN_CENTER, -4, 0);
+        lv_obj_set_size(_rfPill, 42, 14);
+        lv_obj_align(_rfPill, LV_ALIGN_CENTER, -2, 0);
         lv_obj_set_style_bg_color(_rfPill, lv_color_hex(0x1E293B), 0);
         lv_obj_set_style_border_color(_rfPill, lv_color_hex(0x334155), 0);
         lv_obj_set_style_border_width(_rfPill, 1, 0);
@@ -895,7 +984,7 @@ private:
         lv_obj_align(title, LV_ALIGN_LEFT_MID, 29, 0);
 
         _peersRfPill = makeBox(bar);
-        lv_obj_set_size(_peersRfPill, 34, 14);
+        lv_obj_set_size(_peersRfPill, 42, 14);
         lv_obj_align(_peersRfPill, LV_ALIGN_RIGHT_MID, -3, 0);
         lv_obj_set_style_bg_color(_peersRfPill, lv_color_hex(0x1E293B), 0);
         lv_obj_set_style_border_color(_peersRfPill, lv_color_hex(0x334155), 0);
@@ -941,6 +1030,9 @@ private:
 
     static void rebuildPeerList() {
         updateMenuPeerCount();
+        for (auto& p : _peers) {
+            p.subLbl = nullptr;
+        }
         lv_obj_clean(_peerList);
         lv_group_remove_all_objs(_grpPeers);
 
@@ -1088,10 +1180,18 @@ private:
             lv_obj_set_pos(lblName, 30, 3);
 
             lv_obj_t* lblSub = lv_label_create(card);
-            lv_label_set_text(lblSub, peer.paired ? "E2EE Verified" : "Tap OK to Pair");
+            char subBuf[28];
+            formatPeerSub(peer, subBuf, sizeof(subBuf));
+            lv_label_set_text(lblSub, subBuf);
             lv_obj_set_style_text_font(lblSub, &lv_font_montserrat_10, 0);
-            lv_obj_set_style_text_color(lblSub, peer.paired ? COL_EMERALD : COL_AMBER, 0);
+            lv_obj_set_style_text_color(
+                lblSub,
+                (peer.paired && peer.hasLink) ? linkColor(peer.lastRssi10)
+                                              : (peer.paired ? COL_EMERALD : COL_AMBER),
+                0
+            );
             lv_obj_set_pos(lblSub, 30, 16);
+            _peers[i].subLbl = lblSub;
 
             lv_obj_t* pChev = lv_label_create(card);
             lv_label_set_text(pChev, LV_SYMBOL_RIGHT);
@@ -1152,11 +1252,24 @@ private:
         lv_obj_set_style_bg_color(_peerDot, COL_EMERALD, 0);
 
         _lblChatTitle = lv_label_create(bar);
-        lv_obj_set_width(_lblChatTitle, 84);
+        lv_obj_set_width(_lblChatTitle, 64);
         lv_label_set_long_mode(_lblChatTitle, LV_LABEL_LONG_CLIP);
-        lv_obj_set_style_text_font(_lblChatTitle, &lv_font_montserrat_12, 0);
+        lv_obj_set_style_text_font(_lblChatTitle, &lv_font_montserrat_10, 0);
         lv_obj_set_style_text_color(_lblChatTitle, COL_TEXT, 0);
-        lv_obj_align(_lblChatTitle, LV_ALIGN_LEFT_MID, 40, 0);
+        lv_obj_align(_lblChatTitle, LV_ALIGN_LEFT_MID, 38, 0);
+
+        // 4-bar RF link quality meter
+        lv_obj_t* sigWrap = makeBox(bar);
+        lv_obj_set_size(sigWrap, 18, 12);
+        lv_obj_align(sigWrap, LV_ALIGN_RIGHT_MID, -34, 0);
+        lv_obj_set_style_bg_opa(sigWrap, LV_OPA_TRANSP, 0);
+        for (int b = 0; b < 4; b++) {
+            _chatBars[b] = makeBox(sigWrap);
+            lv_obj_set_size(_chatBars[b], 3, (b + 1) * 3);
+            lv_obj_align(_chatBars[b], LV_ALIGN_BOTTOM_LEFT, b * 5, 0);
+            lv_obj_set_style_radius(_chatBars[b], 1, 0);
+            lv_obj_set_style_bg_color(_chatBars[b], lv_color_hex(0x1E293B), 0);
+        }
 
         // T9 mode pill
         lv_obj_t* t9Pill = makeBox(bar);
@@ -1281,12 +1394,17 @@ private:
         }
 
         const char* titleText = nullptr;
+        bool    peerHasLink = false;
+        int16_t peerRssi10  = 0;
         for (const auto& p : _peers) {
             if (p.uid == peerUid) {
-                titleText = p.label.c_str();
+                titleText   = p.label.c_str();
+                peerHasLink = p.hasLink;
+                peerRssi10  = p.lastRssi10;
                 break;
             }
         }
+        updateChatLinkMeter(peerHasLink, peerRssi10);
         if (titleText && titleText[0]) {
             lv_label_set_text(_lblChatTitle, titleText);
         } else {

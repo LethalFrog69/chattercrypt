@@ -62,7 +62,8 @@ enum class UiEventType : uint8_t {
     SHOW_SAS,
     PAIR_RESULT,
     PEER_DISCOVERED,
-    RANGE_UPDATE
+    RANGE_UPDATE,
+    LINK_QUALITY
 };
 
 struct UiEvent {
@@ -71,6 +72,8 @@ struct UiEvent {
     uint32_t    msgId;
     uint32_t    sasCode;
     bool        success;
+    int16_t     rssi10;
+    int16_t     snr10;
     RangeStats  range;
     char        nickname[16];
     uint16_t    len;

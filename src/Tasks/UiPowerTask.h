@@ -327,6 +327,10 @@ static void uiPowerTask(void* /*param*/) {
                     ChatterAppUI::onRangeUpdate(evt.range);
                     break;
 
+                case UiEventType::LINK_QUALITY:
+                    ChatterAppUI::onLinkQuality(evt.peerUid, evt.rssi10, evt.snr10);
+                    break;
+
                 case UiEventType::KEYPAD_ACTIVITY:
                     break;
             }
