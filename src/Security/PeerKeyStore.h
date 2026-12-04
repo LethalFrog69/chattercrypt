@@ -6,6 +6,7 @@
 #include <Ed25519.h>
 #include <mbedtls/md.h>
 #include <mbedtls/pkcs5.h>
+#include <mbedtls/platform_util.h>
 #include <vector>
 #include "PowerCryptoGuards.h"
 #include "ChatterCrypto.h"
@@ -37,9 +38,32 @@ public:
 
     bool isUnlocked() const { return _unlocked; }
 
+    void lock() {
+        _unlocked = false;
+        mbedtls_platform_zeroize(_ramKek, sizeof(_ramKek));
+    }
+
+    uint32_t remainingLockoutSec() {
+        ensureFailStateLoaded();
+        if (_lockoutUntilMs == 0) return 0;
+        const int32_t remMs = static_cast<int32_t>(_lockoutUntilMs - millis());
+        if (remMs <= 0) {
+            _lockoutUntilMs = 0;
+            return 0;
+        }
+        return static_cast<uint32_t>((remMs + 999) / 1000);
+    }
+
     // Unlocks existing PIN-wrapped identity or provisions a new Ed25519 identity on first boot.
-    // Returns false if an existing identity exists and the entered PIN is wrong.
-    bool unlockWithPin(const char* pin, uint8_t outIdPriv[32], uint8_t outIdPub[32]) {
+    // Returns false if locked out, or if an existing identity exists and the entered PIN is wrong.
+    bool unlockWithPin(const char* pin, uint8_t outIdPriv[32], uint8_t outIdPub[32],
+                       uint32_t* outRetryWaitSec = nullptr) {
+        if (outRetryWaitSec) *outRetryWaitSec = 0;
+        ensureFailStateLoaded();
+        if (uint32_t rem = remainingLockoutSec(); rem > 0) {
+            if (outRetryWaitSec) *outRetryWaitSec = rem;
+            return false;
+        }
         if (!pin) return false;
         const size_t pinLen = strlen(pin);
         if (pinLen < 6) return false;
@@ -81,7 +105,7 @@ public:
         mbedtls_md_free(&ctx);
 
         if (rc != 0) {
-            memset(candidateKek, 0, sizeof(candidateKek));
+            mbedtls_platform_zeroize(candidateKek, sizeof(candidateKek));
             prefs.end();
             return false;
         }
@@ -100,22 +124,32 @@ public:
             aead.clear();
 
             if (!valid) {
-                memset(candidateKek, 0, sizeof(candidateKek));
-                memset(outIdPriv, 0, 32);
+                mbedtls_platform_zeroize(candidateKek, sizeof(candidateKek));
+                mbedtls_platform_zeroize(outIdPriv, 32);
+                _pinFails++;
+                persistPinFails(_pinFails);
+                const uint32_t waitSec = backoffSecForFails(_pinFails);
+                _lockoutUntilMs = (waitSec > 0) ? (millis() + waitSec * 1000UL) : 0;
+                if (outRetryWaitSec) *outRetryWaitSec = waitSec;
                 return false; // Wrong PIN
             }
 
             // Always re-derive public key from private key in RAM (prevents pub/priv mismatch oracle)
             Ed25519::derivePublicKey(outIdPub, outIdPriv);
             memcpy(_ramKek, candidateKek, 32);
-            memset(candidateKek, 0, sizeof(candidateKek));
+            mbedtls_platform_zeroize(candidateKek, sizeof(candidateKek));
+            if (_pinFails != 0) {
+                _pinFails = 0;
+                persistPinFails(0);
+            }
+            _lockoutUntilMs = 0;
             _unlocked = true;
             return true;
         }
 
         // First boot: generate Ed25519 identity via hardware-seeded DRBG & seal with RAM KEK
         if (!PowerCryptoGuards::fillHardwareRandom(outIdPriv, 32)) {
-            memset(candidateKek, 0, sizeof(candidateKek));
+            mbedtls_platform_zeroize(candidateKek, sizeof(candidateKek));
             prefs.end();
             return false;
         }
@@ -123,8 +157,8 @@ public:
 
         uint8_t blob[60];
         if (!PowerCryptoGuards::fillHardwareRandom(blob, 12)) {
-            memset(candidateKek, 0, sizeof(candidateKek));
-            memset(outIdPriv, 0, 32);
+            mbedtls_platform_zeroize(candidateKek, sizeof(candidateKek));
+            mbedtls_platform_zeroize(outIdPriv, 32);
             prefs.end();
             return false;
         }
@@ -142,7 +176,12 @@ public:
         prefs.end();
 
         memcpy(_ramKek, candidateKek, 32);
-        memset(candidateKek, 0, sizeof(candidateKek));
+        mbedtls_platform_zeroize(candidateKek, sizeof(candidateKek));
+        if (_pinFails != 0) {
+            _pinFails = 0;
+            persistPinFails(0);
+        }
+        _lockoutUntilMs = 0;
         _unlocked = true;
         return true;
     }
@@ -297,8 +336,43 @@ public:
     }
 
 private:
-    bool    _unlocked = false;
-    uint8_t _ramKek[32]{};
+    bool     _unlocked        = false;
+    bool     _failStateLoaded = false;
+    uint32_t _pinFails        = 0;
+    uint32_t _lockoutUntilMs  = 0;
+    uint8_t  _ramKek[32]{};
+
+    static uint32_t backoffSecForFails(uint32_t fails) {
+        if (fails < 3)  return 0;
+        if (fails == 3) return 5;
+        if (fails == 4) return 15;
+        if (fails == 5) return 30;
+        if (fails == 6) return 60;
+        if (fails == 7) return 120;
+        return 300;
+    }
+
+    void ensureFailStateLoaded() {
+        if (_failStateLoaded) return;
+        _failStateLoaded = true;
+        Preferences prefs;
+        if (prefs.begin(NS_IDENTITY, true)) {
+            _pinFails = prefs.getUInt("pin_fails", 0);
+            prefs.end();
+        }
+        const uint32_t waitSec = backoffSecForFails(_pinFails);
+        if (waitSec > 0) {
+            _lockoutUntilMs = millis() + waitSec * 1000UL;
+        }
+    }
+
+    void persistPinFails(uint32_t fails) {
+        Preferences prefs;
+        if (prefs.begin(NS_IDENTITY, false)) {
+            prefs.putUInt("pin_fails", fails);
+            prefs.end();
+        }
+    }
 
     static void formatPeerKey(uint64_t uid, char outKey[15]) {
         snprintf(outKey, 15, "p_%012llx", (unsigned long long)(uid & 0xFFFFFFFFFFFFULL));

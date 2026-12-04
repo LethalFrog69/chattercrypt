@@ -4,6 +4,7 @@
 #include <LittleFS.h>
 #include <ChaChaPoly.h>
 #include <mbedtls/md.h>
+#include <mbedtls/platform_util.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #include <vector>
@@ -24,12 +25,29 @@ public:
         if (!_mutex) _mutex = xSemaphoreCreateMutex();
         if (!_mutex || !derivedStorageKey) return false;
 
-        if (!LittleFS.begin(true)) return false;
-        if (!LittleFS.exists("/chats")) LittleFS.mkdir("/chats");
+        if (!_fsMounted) {
+            if (!LittleFS.begin(true)) return false;
+            if (!LittleFS.exists("/chats")) LittleFS.mkdir("/chats");
+            _fsMounted = true;
+        }
 
         memcpy(_storageKey, derivedStorageKey, 32);
         _ready = true;
         return true;
+    }
+
+    static void lock() {
+        _ready = false;
+        if (_mutex && xSemaphoreTake(_mutex, pdMS_TO_TICKS(500)) == pdTRUE) {
+            mbedtls_platform_zeroize(_storageKey, sizeof(_storageKey));
+            mbedtls_platform_zeroize(_plainBuf, sizeof(_plainBuf));
+            mbedtls_platform_zeroize(_cipherBuf, sizeof(_cipherBuf));
+            xSemaphoreGive(_mutex);
+        } else {
+            mbedtls_platform_zeroize(_storageKey, sizeof(_storageKey));
+            mbedtls_platform_zeroize(_plainBuf, sizeof(_plainBuf));
+            mbedtls_platform_zeroize(_cipherBuf, sizeof(_cipherBuf));
+        }
     }
 
     static bool appendMessage(uint64_t peerUid, bool outgoing,
@@ -48,7 +66,7 @@ public:
         uint8_t nonce[12];
         uint8_t tag[16];
         if (!PowerCryptoGuards::fillHardwareRandom(nonce, sizeof(nonce))) {
-            memset(_plainBuf, 0, sizeof(_plainBuf));
+            mbedtls_platform_zeroize(_plainBuf, sizeof(_plainBuf));
             xSemaphoreGive(_mutex);
             return false;
         }
@@ -65,7 +83,7 @@ public:
         aead.encrypt(_cipherBuf, _plainBuf, plainLen);
         aead.computeTag(tag, sizeof(tag));
         aead.clear();
-        memset(_plainBuf, 0, sizeof(_plainBuf));
+        mbedtls_platform_zeroize(_plainBuf, sizeof(_plainBuf));
 
         bool ok = false;
         File f = LittleFS.open(path, FILE_APPEND);
@@ -131,7 +149,7 @@ public:
                     results.erase(results.begin());
                 }
             }
-            memset(_plainBuf, 0, sizeof(_plainBuf));
+            mbedtls_platform_zeroize(_plainBuf, sizeof(_plainBuf));
         }
 
         f.close();
@@ -141,6 +159,7 @@ public:
 
 private:
     static inline SemaphoreHandle_t _mutex = nullptr;
+    static inline bool    _fsMounted = false;
     static inline bool    _ready = false;
     static inline uint8_t _storageKey[32]{};
     static inline uint8_t _plainBuf[MAX_RECORD_PLAIN]{};

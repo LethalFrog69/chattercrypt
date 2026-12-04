@@ -5,7 +5,9 @@
 #include <Curve25519.h>
 #include <Ed25519.h>
 #include <mbedtls/md.h>
+#include <mbedtls/platform_util.h>
 #include <mbedtls/sha256.h>
+#include "AppEvents.h"
 #include "PowerCryptoGuards.h"
 #include "PeerKeyStore.h"
 
@@ -115,14 +117,18 @@ public:
             if (_state == State::INITIATOR_WAIT_ACK) {
                 if (isIdentityKeyConflict(_peerUid, pkt.ed25519Pub)) return;
                 if (!verifyPacket(pkt, _nonceA)) {
+#if CHATTER_DEBUG_CLI
                     Serial.println("[Pair] Ignored forged PAIR_ABORT");
+#endif
                     return;
                 }
             } else {
                 if (memcmp(pkt.ed25519Pub, _peerIdPub, 32) != 0) return;
                 const uint8_t* expectedBind = _isInitiator ? _nonceA : _nonceB;
                 if (!verifyPacket(pkt, expectedBind)) {
+#if CHATTER_DEBUG_CLI
                     Serial.println("[Pair] Ignored forged PAIR_ABORT");
+#endif
                     return;
                 }
             }
@@ -193,20 +199,26 @@ public:
 
     State getState() const { return _state; }
 
+    void lock() {
+        reset();
+        mbedtls_platform_zeroize(_myIdPriv, sizeof(_myIdPriv));
+        mbedtls_platform_zeroize(_myIdPub,  sizeof(_myIdPub));
+    }
+
     void reset() {
         _state          = State::IDLE;
         _isInitiator    = false;
         _localConfirmed = false;
         _peerConfirmed  = false;
         _peerUid        = 0;
-        memset(_myEphPriv,  0, sizeof(_myEphPriv));
-        memset(_myEphPub,   0, sizeof(_myEphPub));
-        memset(_peerIdPub,  0, sizeof(_peerIdPub));
-        memset(_peerCommit, 0, sizeof(_peerCommit));
-        memset(_pendingTxKey, 0, sizeof(_pendingTxKey));
-        memset(_pendingRxKey, 0, sizeof(_pendingRxKey));
-        memset(_nonceA,     0, sizeof(_nonceA));
-        memset(_nonceB,     0, sizeof(_nonceB));
+        mbedtls_platform_zeroize(_myEphPriv,    sizeof(_myEphPriv));
+        mbedtls_platform_zeroize(_myEphPub,     sizeof(_myEphPub));
+        mbedtls_platform_zeroize(_peerIdPub,    sizeof(_peerIdPub));
+        mbedtls_platform_zeroize(_peerCommit,   sizeof(_peerCommit));
+        mbedtls_platform_zeroize(_pendingTxKey, sizeof(_pendingTxKey));
+        mbedtls_platform_zeroize(_pendingRxKey, sizeof(_pendingRxKey));
+        mbedtls_platform_zeroize(_nonceA,       sizeof(_nonceA));
+        mbedtls_platform_zeroize(_nonceB,       sizeof(_nonceB));
     }
 
 private:
@@ -276,8 +288,10 @@ private:
         CryptoBoostGuard boost;
         if (!verifyPacket(pkt, nullptr)) return;
         if (isIdentityKeyConflict(pkt.senderUid, pkt.ed25519Pub)) {
+#if CHATTER_DEBUG_CLI
             Serial.printf("[Pair] Rejected HELLO: pinned key mismatch for %04X\n",
                           static_cast<unsigned int>((pkt.senderUid >> 32) & 0xFFFF));
+#endif
             return;
         }
 
@@ -317,8 +331,10 @@ private:
         CryptoBoostGuard boost;
         if (!verifyPacket(pkt, _nonceA)) return;
         if (isIdentityKeyConflict(_peerUid, pkt.ed25519Pub)) {
+#if CHATTER_DEBUG_CLI
             Serial.printf("[Pair] Rejected ACK: pinned key mismatch for %04X\n",
                           static_cast<unsigned int>((_peerUid >> 32) & 0xFFFF));
+#endif
             sendAbort();
             fail();
             return;
@@ -365,8 +381,10 @@ private:
             cdiff |= static_cast<uint8_t>(expectedCommit[i] ^ _peerCommit[i]);
         }
         if (cdiff != 0) {
+#if CHATTER_DEBUG_CLI
             Serial.printf("[Pair] Rejected REVEAL: commitment mismatch for %04X\n",
                           static_cast<unsigned int>((_peerUid >> 32) & 0xFFFF));
+#endif
             sendAbort();
             fail();
             return;
@@ -399,12 +417,12 @@ private:
     bool deriveSessionAndSas(const uint8_t peerX25519Pub[32], uint32_t& outSas) {
         uint8_t shared[32];
         bool ok = Curve25519::eval(shared, _myEphPriv, peerX25519Pub);
-        memset(_myEphPriv, 0, sizeof(_myEphPriv));
+        mbedtls_platform_zeroize(_myEphPriv, sizeof(_myEphPriv));
 
         uint8_t diff = 0;
         for (size_t i = 0; i < 32; i++) diff |= shared[i];
         if (!ok || diff == 0) {
-            memset(shared, 0, sizeof(shared));
+            mbedtls_platform_zeroize(shared, sizeof(shared));
             return false;
         }
 
@@ -434,8 +452,8 @@ private:
             memcpy(_pendingTxKey, iAmLow ? keyL2H : keyH2L, 32);
             memcpy(_pendingRxKey, iAmLow ? keyH2L : keyL2H, 32);
         }
-        memset(keyL2H, 0, sizeof(keyL2H));
-        memset(keyH2L, 0, sizeof(keyH2L));
+        mbedtls_platform_zeroize(keyL2H, sizeof(keyL2H));
+        mbedtls_platform_zeroize(keyH2L, sizeof(keyH2L));
 
         uint8_t sasDigest[32];
         mbedtls_sha256_context sha;
@@ -452,7 +470,7 @@ private:
         mbedtls_sha256_finish_ret(&sha, sasDigest);
         mbedtls_sha256_free(&sha);
 
-        memset(shared, 0, sizeof(shared));
+        mbedtls_platform_zeroize(shared, sizeof(shared));
         if (rc != 0) return false;
 
         uint32_t raw = ((uint32_t)sasDigest[0] << 24) | ((uint32_t)sasDigest[1] << 16) |
@@ -532,8 +550,10 @@ private:
 
         uint64_t savedUid = _peerUid;
         if (isIdentityKeyConflict(savedUid, _peerIdPub)) {
+#if CHATTER_DEBUG_CLI
             Serial.printf("[Pair] Blocked commit: pinned key mismatch for %04X\n",
                           static_cast<unsigned int>((savedUid >> 32) & 0xFFFF));
+#endif
             fail();
             return;
         }

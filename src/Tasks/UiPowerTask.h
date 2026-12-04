@@ -4,6 +4,7 @@
 #include <lvgl.h>
 #include <esp_adc_cal.h>
 #include <soc/efuse_reg.h>
+#include <mbedtls/platform_util.h>
 #include "AppEvents.h"
 #include "AppSettings.h"
 #include "BoardPins.h"
@@ -85,27 +86,60 @@ static int readBatteryPercent(const BatteryMonitorState& st) {
 }
 } // namespace
 
+#if CHATTER_DEBUG_CLI
 static uint16_t shortUid16(uint64_t uid) {
     return static_cast<uint16_t>((uid >> 32) & 0xFFFF);
 }
 
-static void handleSerialLine(const char* rawLine) {
+static void handleSerialLine(const char* rawLine, bool vaultUnlocked) {
     String line(rawLine);
     line.trim();
     if (line.length() == 0) return;
 
     if (line.equalsIgnoreCase("help")) {
-        Serial.println("[CLI] Commands: help | pin <digits> | beacon | peers | pair [4hex] | sas yes|no | send <text> | settings | name <text> | beep on|off");
+        Serial.println("[CLI] Commands: help | pin <digits> | lock | beacon | peers | pair [4hex] | sas yes|no | send <text> | settings | name <text> | beep on|off");
+        return;
+    }
+
+    if (line.startsWith("pin ")) {
+        String p = line.substring(4);
+        p.trim();
+        if (p.length() < 6 || p.length() >= sizeof(RadioCmd::pin)) {
+            Serial.println("[CLI] ERR: PIN must be 6-15 digits");
+            return;
+        }
+        RadioCmd cmd{};
+        cmd.type = RadioCmdType::UNLOCK_WITH_PIN;
+        strncpy(cmd.pin, p.c_str(), sizeof(cmd.pin) - 1);
+        xQueueSend(gRadioQueue, &cmd, pdMS_TO_TICKS(50));
+        mbedtls_platform_zeroize(cmd.pin, sizeof(cmd.pin));
+        Serial.println("[CLI] PIN unlock requested");
+        return;
+    }
+
+    if (!vaultUnlocked) {
+        Serial.println("[CLI] ERR: Vault locked");
+        return;
+    }
+
+    if (line.equalsIgnoreCase("lock")) {
+        RadioCmd cmd{};
+        cmd.type = RadioCmdType::LOCK_VAULT;
+        xQueueSend(gRadioQueue, &cmd, pdMS_TO_TICKS(50));
+        Serial.println("[CLI] Vault lock requested");
         return;
     }
 
     if (line.equalsIgnoreCase("settings")) {
         AppSettingsData cfg = AppSettings::get();
-        Serial.printf("[CLI] Settings: name=%s sleep=%us pair=%us sas=%us beep=%s\n",
+        char lockBuf[12];
+        AppSettings::formatAutoLockLabel(cfg.autoLockSec, lockBuf, sizeof(lockBuf));
+        Serial.printf("[CLI] Settings: name=%s sleep=%us pair=%us sas=%us lock=%s beep=%s\n",
                       cfg.deviceName,
                       static_cast<unsigned int>(cfg.screenSleepSec),
                       static_cast<unsigned int>(cfg.pairWindowSec),
                       static_cast<unsigned int>(cfg.sasTimeoutSec),
+                      lockBuf,
                       cfg.msgBeep ? "ON" : "OFF");
         return;
     }
@@ -128,21 +162,6 @@ static void handleSerialLine(const char* rawLine) {
         AppSettings::save(cfg);
         if (cfg.msgBeep) DisplayAndKeypad::playConfirmChirp();
         Serial.printf("[CLI] Msg beep %s\n", cfg.msgBeep ? "ON" : "OFF");
-        return;
-    }
-
-    if (line.startsWith("pin ")) {
-        String p = line.substring(4);
-        p.trim();
-        if (p.length() < 6 || p.length() >= sizeof(RadioCmd::pin)) {
-            Serial.println("[CLI] ERR: PIN must be 6-15 digits");
-            return;
-        }
-        RadioCmd cmd{};
-        cmd.type = RadioCmdType::UNLOCK_WITH_PIN;
-        strncpy(cmd.pin, p.c_str(), sizeof(cmd.pin) - 1);
-        xQueueSend(gRadioQueue, &cmd, pdMS_TO_TICKS(50));
-        Serial.println("[CLI] PIN unlock requested");
         return;
     }
 
@@ -217,7 +236,7 @@ static void handleSerialLine(const char* rawLine) {
     Serial.println("[CLI] Unknown command (try 'help')");
 }
 
-static void pollSerialConsole() {
+static void pollSerialConsole(bool vaultUnlocked, uint32_t& lastUserInputMs) {
     static char   buf[256];
     static size_t pos = 0;
 
@@ -232,7 +251,9 @@ static void pollSerialConsole() {
         if (c == '\n') {
             buf[pos] = '\0';
             pos = 0;
-            handleSerialLine(buf);
+            lastUserInputMs = millis();
+            handleSerialLine(buf, vaultUnlocked);
+            mbedtls_platform_zeroize(buf, sizeof(buf));
             Serial.flush();
         } else if (pos + 1 < sizeof(buf)) {
             buf[pos++] = static_cast<char>(c);
@@ -241,45 +262,59 @@ static void pollSerialConsole() {
 
     PowerCryptoGuards::serviceCliNoSleep();
 }
+#endif
 
 static void uiPowerTask(void* /*param*/) {
     bool     displayAwake    = true;
+    bool     vaultUnlocked   = false;
     uint32_t lastActivityMs  = millis();
+    uint32_t lastUserInputMs = lastActivityMs;
     uint32_t lastBatteryMs   = 0;
     const BatteryMonitorState batState = initBatteryMonitor();
 
+#if CHATTER_DEBUG_CLI
     Serial.setRxFIFOFull(1);
     Serial.println("[CLI] Ready (type 'help')");
     Serial.flush();
+#endif
 
     static UiEvent evt{};
     for (;;) {
         bool uiDirty = false;
-        pollSerialConsole();
+#if CHATTER_DEBUG_CLI
+        pollSerialConsole(vaultUnlocked, lastUserInputMs);
+#endif
 
         // 1. Drain all pending Core 0 events
         while (xQueueReceive(gUiQueue, &evt, 0) == pdTRUE) {
-            uiDirty        = true;
-            lastActivityMs = millis();
-            if (!displayAwake) {
-                DisplayAndKeypad::setDisplayPower(true);
-                displayAwake = true;
+            uiDirty = true;
+            if (evt.type != UiEventType::VAULT_LOCKED &&
+                evt.type != UiEventType::LINK_QUALITY) {
+                lastActivityMs = millis();
+                if (!displayAwake) {
+                    DisplayAndKeypad::setDisplayPower(true);
+                    displayAwake = true;
+                }
             }
 
             switch (evt.type) {
                 case UiEventType::SHOW_SAS:
+#if CHATTER_DEBUG_CLI
                     Serial.printf("[CLI] SAS %04X CODE=%03lu %03lu\n",
                                   static_cast<unsigned int>(shortUid16(evt.peerUid)),
                                   static_cast<unsigned long>(evt.sasCode / 1000),
                                   static_cast<unsigned long>(evt.sasCode % 1000));
+#endif
                     ChatterAppUI::showSasPrompt(evt.peerUid, evt.sasCode);
                     break;
 
                 case UiEventType::MSG_RECEIVED:
+#if CHATTER_DEBUG_CLI
                     Serial.printf("[CLI] RX from %04X: %.*s\n",
                                   static_cast<unsigned int>(shortUid16(evt.peerUid)),
                                   static_cast<int>(evt.len),
                                   reinterpret_cast<const char*>(evt.payload));
+#endif
                     if (AppSettings::get().msgBeep) {
                         DisplayAndKeypad::playMessageBeep();
                     }
@@ -287,43 +322,71 @@ static void uiPowerTask(void* /*param*/) {
                     break;
 
                 case UiEventType::MSG_DELIVERY_STATUS:
+#if CHATTER_DEBUG_CLI
                     Serial.printf("[CLI] TX id=%08lX %s\n",
                                   static_cast<unsigned long>(evt.msgId),
                                   evt.success ? "DELIVERED" : "FAILED");
+#endif
                     ChatterAppUI::onDeliveryStatus(evt.msgId, evt.success);
                     break;
 
                 case UiEventType::PAIR_RESULT:
+#if CHATTER_DEBUG_CLI
                     Serial.printf("[CLI] PAIR %04X %s\n",
                                   static_cast<unsigned int>(shortUid16(evt.peerUid)),
                                   evt.success ? "SUCCESS" : "FAILED");
+#endif
                     ChatterAppUI::onPairResult(evt.peerUid, evt.success);
                     break;
 
                 case UiEventType::PIN_STATUS:
-                    Serial.printf("[CLI] PIN %s\n", evt.success ? "UNLOCKED" : "FAILED");
-                    ChatterAppUI::onPinResult(evt.success);
+                    vaultUnlocked = evt.success;
+                    if (evt.success) lastUserInputMs = millis();
+#if CHATTER_DEBUG_CLI
+                    if (evt.success) {
+                        Serial.println("[CLI] PIN UNLOCKED");
+                    } else if (evt.retryWaitSec > 0) {
+                        Serial.printf("[CLI] PIN FAILED (wait %lus)\n",
+                                      static_cast<unsigned long>(evt.retryWaitSec));
+                    } else {
+                        Serial.println("[CLI] PIN FAILED");
+                    }
+#endif
+                    ChatterAppUI::onPinResult(evt.success, evt.retryWaitSec);
+                    break;
+
+                case UiEventType::VAULT_LOCKED:
+                    vaultUnlocked = false;
+#if CHATTER_DEBUG_CLI
+                    Serial.println("[CLI] VAULT LOCKED");
+#endif
+                    ChatterAppUI::onVaultLocked();
                     break;
 
                 case UiEventType::DISCOVERY_STATE:
+#if CHATTER_DEBUG_CLI
                     if (evt.success) {
                         Serial.printf("[CLI] DISCOVERY OPEN (%us)\n",
                                       static_cast<unsigned int>(AppSettings::get().pairWindowSec));
                     } else {
                         Serial.println("[CLI] DISCOVERY CLOSED");
                     }
+#endif
                     ChatterAppUI::onDiscoveryState(evt.success);
                     break;
 
                 case UiEventType::PEER_DISCOVERED:
+#if CHATTER_DEBUG_CLI
                     Serial.printf("[CLI] PEER %04X %s %s\n",
                                   static_cast<unsigned int>(shortUid16(evt.peerUid)),
                                   evt.nickname,
                                   evt.success ? "(PAIRED)" : "(NEW)");
+#endif
                     ChatterAppUI::addOrUpdatePeer(evt.peerUid, evt.nickname, evt.success);
                     break;
 
                 case UiEventType::RANGE_UPDATE:
+                    lastUserInputMs = millis();
                     ChatterAppUI::onRangeUpdate(evt.range);
                     break;
 
@@ -334,13 +397,16 @@ static void uiPowerTask(void* /*param*/) {
                 case UiEventType::KEYPAD_ACTIVITY:
                     break;
             }
+#if CHATTER_DEBUG_CLI
             Serial.flush();
+#endif
         }
 
         // 2. Poll 74HC165 keypad & route to T9 if composer is focused
         if (DisplayAndKeypad::pollActivity()) {
-            uiDirty        = true;
-            lastActivityMs = millis();
+            uiDirty         = true;
+            lastActivityMs  = millis();
+            lastUserInputMs = lastActivityMs;
             if (!displayAwake) {
                 DisplayAndKeypad::setDisplayPower(true);
                 displayAwake = true;
@@ -372,6 +438,15 @@ static void uiPowerTask(void* /*param*/) {
         if (displayAwake && sleepMs > 0 && (now - lastActivityMs >= sleepMs)) {
             DisplayAndKeypad::setDisplayPower(false);
             displayAwake = false;
+        }
+
+        // 5. Auto-lock vault & zeroise RAM keys after configured inactivity timeout
+        const uint32_t lockMs = static_cast<uint32_t>(AppSettings::get().autoLockSec) * 1000UL;
+        if (vaultUnlocked && lockMs > 0 && (now - lastUserInputMs >= lockMs)) {
+            vaultUnlocked = false;
+            RadioCmd lcmd{};
+            lcmd.type = RadioCmdType::LOCK_VAULT;
+            xQueueSend(gRadioQueue, &lcmd, pdMS_TO_TICKS(50));
         }
 
         // 5. Event-driven LVGL refresh & optimal FreeRTOS sleep timeout

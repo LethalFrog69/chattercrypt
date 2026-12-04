@@ -3,6 +3,7 @@
 #include <Arduino.h>
 #include <functional>
 #include <esp_system.h>
+#include <mbedtls/platform_util.h>
 #include "AppEvents.h"
 
 class ReliableTransport {
@@ -36,8 +37,15 @@ public:
         _send     = sendFn;
         _onRx     = rxFn;
         _onStatus = statusFn;
-        _tx.active = false;
-        for (auto& s : _rxSlots) s.active = false;
+        reset();
+    }
+
+    void reset() {
+        mbedtls_platform_zeroize(&_tx, sizeof(_tx));
+        mbedtls_platform_zeroize(_rxSlots, sizeof(_rxSlots));
+        mbedtls_platform_zeroize(_reasmBuf, sizeof(_reasmBuf));
+        _tx = TxState{};
+        for (auto& s : _rxSlots) s = RxSlot{};
     }
 
     bool isTxBusy() const { return _tx.active; }

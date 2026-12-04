@@ -4,6 +4,10 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
 
+#ifndef CHATTER_DEBUG_CLI
+#define CHATTER_DEBUG_CLI 0
+#endif
+
 static constexpr size_t MAX_APP_MSG_LEN = 796; // 4 chunks x 199 bytes
 
 enum class RangeTestMode : uint8_t {
@@ -35,7 +39,8 @@ enum class RadioCmdType : uint8_t {
     CONFIRM_SAS,
     SEND_BEACON,
     SET_DISCOVERY_WINDOW, // Enables/extends 60-second window for 0xA0 beacons & 0xA1 pairing
-    RANGE_CONFIG
+    RANGE_CONFIG,
+    LOCK_VAULT
 };
 
 struct RadioCmd {
@@ -63,7 +68,8 @@ enum class UiEventType : uint8_t {
     PAIR_RESULT,
     PEER_DISCOVERED,
     RANGE_UPDATE,
-    LINK_QUALITY
+    LINK_QUALITY,
+    VAULT_LOCKED
 };
 
 struct UiEvent {
@@ -71,6 +77,7 @@ struct UiEvent {
     uint64_t    peerUid;
     uint32_t    msgId;
     uint32_t    sasCode;
+    uint32_t    retryWaitSec;
     bool        success;
     int16_t     rssi10;
     int16_t     snr10;

@@ -4,6 +4,7 @@
 #include <SPI.h>
 #include <RadioLib.h>
 #include <ChaChaPoly.h>
+#include <mbedtls/platform_util.h>
 #include <unordered_map>
 #include <string>
 #include "AppEvents.h"
@@ -145,6 +146,7 @@ static bool transmitRaw(const uint8_t* data, size_t len) {
 
     gRadio->setDio1Action(onLoraDio1);
     int rxSt = gRadio->startReceive();
+#if CHATTER_DEBUG_CLI
     Serial.printf("[Radio] TX type=0x%02X len=%u cad=%d tx=%d rx=%d dio1=%d\n",
                   (len > 0) ? data[0] : 0,
                   static_cast<unsigned int>(len),
@@ -152,6 +154,10 @@ static bool transmitRaw(const uint8_t* data, size_t len) {
                   txState,
                   rxSt,
                   digitalRead(BoardPins::LORA_DIO1));
+#else
+    (void)lastCad;
+    (void)rxSt;
+#endif
     return (txState == RADIOLIB_ERR_NONE);
 }
 
@@ -316,7 +322,7 @@ static bool sendEncryptedFrame(uint64_t peerUid, const uint8_t* plain, size_t le
 
     bool ok = ChatterCrypto::sealPacket(msgKey, ESP.getEfuseMac(), peerUid,
                                         ctr, plain, len, frame + 1, &sealedLen);
-    memset(msgKey, 0, sizeof(msgKey));
+    mbedtls_platform_zeroize(msgKey, sizeof(msgKey));
     if (!ok) return false;
 
     return transmitRaw(frame, sealedLen + 1);
@@ -327,7 +333,9 @@ static void handleIncomingLora() {
     uint16_t irq = gRadio->getIrqStatus();
     if ((irq & (RADIOLIB_SX126X_IRQ_RX_DONE | RADIOLIB_SX126X_IRQ_CRC_ERR | RADIOLIB_SX126X_IRQ_HEADER_ERR)) == 0) {
         if (irq != 0) {
+#if CHATTER_DEBUG_CLI
             Serial.printf("[Radio] IRQ=0x%04X (non-RX)\n", static_cast<unsigned int>(irq));
+#endif
             gRadio->startReceive();
         }
         return;
@@ -336,9 +344,11 @@ static void handleIncomingLora() {
     uint8_t buf[ChatterCrypto::MAX_LORA];
     size_t len = gRadio->getPacketLength();
     if (len < 2 || len > sizeof(buf)) {
+#if CHATTER_DEBUG_CLI
         Serial.printf("[Radio] RX badlen=%u irq=0x%04X\n",
                       static_cast<unsigned int>(len),
                       static_cast<unsigned int>(irq));
+#endif
         gRadio->startReceive();
         return;
     }
@@ -348,21 +358,27 @@ static void handleIncomingLora() {
     float rxSnr  = gRadio->getSNR();
     gRadio->startReceive();
     if (state != RADIOLIB_ERR_NONE) {
+#if CHATTER_DEBUG_CLI
         Serial.printf("[Radio] RX err=%d len=%u irq=0x%04X rssi=%.1f snr=%.1f\n",
                       state,
                       static_cast<unsigned int>(len),
                       static_cast<unsigned int>(irq),
                       rxRssi,
                       rxSnr);
+#endif
         return;
     }
 
+#if CHATTER_DEBUG_CLI
     Serial.printf("[Radio] RX type=0x%02X len=%u rssi=%.1f snr=%.1f\n",
                   buf[0], static_cast<unsigned int>(len), rxRssi, rxSnr);
+#endif
 
     // Ignore all RF traffic until user unlocks device with PIN
     if (!gKeyStore.isUnlocked()) {
+#if CHATTER_DEBUG_CLI
         Serial.println("[Radio] RX drop: locked");
+#endif
         return;
     }
 
@@ -416,27 +432,35 @@ static void handleIncomingLora() {
     // 1. Signed Discovery Beacons (0xA0) — gated by 60s user discovery window + rate limit
     if (type == DiscoveryBeacon::PKT_BEACON) {
         if (!isDiscoveryWindowOpen()) {
+#if CHATTER_DEBUG_CLI
             Serial.println("[Radio] Beacon ignored (discovery closed)");
+#endif
             return;
         }
         uint32_t now = millis();
         if (gLastBeaconVerifyMs != 0 && (now - gLastBeaconVerifyMs) < SIG_VERIFY_MIN_INTERVAL) {
+#if CHATTER_DEBUG_CLI
             Serial.println("[Radio] Beacon ignored (rate limit)");
+#endif
             return;
         }
         gLastBeaconVerifyMs = now;
 
         DiscoveryBeacon::BeaconPacket pkt{};
         if (!DiscoveryBeacon::verify(buf, len, pkt)) {
+#if CHATTER_DEBUG_CLI
             Serial.println("[Radio] Beacon verify failed");
+#endif
             return;
         }
         if (pkt.senderUid != ESP.getEfuseMac()) {
             PeerRecord pairedRec{};
             if (getCachedPeer(pkt.senderUid, pairedRec)) {
                 if (memcmp(pkt.ed25519Pub, pairedRec.ed25519Pub, 32) != 0) {
+#if CHATTER_DEBUG_CLI
                     Serial.printf("[Radio] Beacon rejected: key mismatch for paired peer %04X\n",
                                   static_cast<unsigned int>((pkt.senderUid >> 32) & 0xFFFF));
+#endif
                     return;
                 }
                 gKeyStore.savePeerName(pkt.senderUid, pkt.nickname);
@@ -458,12 +482,16 @@ static void handleIncomingLora() {
         if (type == PairingManager::PAIR_HELLO &&
             gPairing.getState() == PairingManager::State::IDLE) {
             if (!isDiscoveryWindowOpen()) {
+#if CHATTER_DEBUG_CLI
                 Serial.println("[Radio] PAIR_HELLO ignored (discovery closed)");
+#endif
                 return;
             }
             uint32_t now = millis();
             if (gLastPairVerifyMs != 0 && (now - gLastPairVerifyMs) < SIG_VERIFY_MIN_INTERVAL) {
+#if CHATTER_DEBUG_CLI
                 Serial.println("[Radio] PAIR_HELLO ignored (rate limit)");
+#endif
                 return;
             }
             gLastPairVerifyMs = now;
@@ -499,9 +527,11 @@ static void handleIncomingLora() {
         if (!ChatterCrypto::deriveMessageKeyForCounter(
                 peer.rxChainKey, peer.rxEpoch, incomingCtr,
                 msgKey, newRxChainKey, &newRxEpoch)) {
+#if CHATTER_DEBUG_CLI
             Serial.printf("[Radio] RX drop: epoch gap (ctr=%lu rxEp=%lu)\n",
                           static_cast<unsigned long>(incomingCtr),
                           static_cast<unsigned long>(peer.rxEpoch));
+#endif
             return;
         }
 
@@ -512,9 +542,9 @@ static void handleIncomingLora() {
         bool valid = ChatterCrypto::openPacket(msgKey, peer.rxCounter,
                                                buf + 1, len - 1,
                                                &hdr, plainBuf, &plainLen);
-        memset(msgKey, 0, sizeof(msgKey));
+        mbedtls_platform_zeroize(msgKey, sizeof(msgKey));
         if (!valid || hdr.recipientUid != ESP.getEfuseMac()) {
-            memset(newRxChainKey, 0, sizeof(newRxChainKey));
+            mbedtls_platform_zeroize(newRxChainKey, sizeof(newRxChainKey));
             return;
         }
 
@@ -524,7 +554,7 @@ static void handleIncomingLora() {
             peer.rxEpoch = newRxEpoch;
             nvsDirty = true;
         }
-        memset(newRxChainKey, 0, sizeof(newRxChainKey));
+        mbedtls_platform_zeroize(newRxChainKey, sizeof(newRxChainKey));
 
         // Persist rxCounter every COUNTER_STRIDE packets or on epoch advance
         if ((hdr.msgCounter - peer.rxCounter) >= COUNTER_STRIDE ||
@@ -539,7 +569,7 @@ static void handleIncomingLora() {
         }
 
         gTransport.onDecryptedPayload(senderUid, plainBuf, plainLen);
-        memset(plainBuf, 0, plainLen);
+        mbedtls_platform_zeroize(plainBuf, sizeof(plainBuf));
         emitLinkQuality(senderUid, rxRssi, rxSnr);
     }
 }
@@ -692,14 +722,15 @@ static void radioCryptoTask(void* /*param*/) {
                     break;
 
                 case RadioCmdType::UNLOCK_WITH_PIN: {
-                    bool ok = gKeyStore.unlockWithPin(cmd.pin, gMyIdPriv, gMyIdPub);
-                    memset(cmd.pin, 0, sizeof(cmd.pin));
+                    uint32_t retryWaitSec = 0;
+                    bool ok = gKeyStore.unlockWithPin(cmd.pin, gMyIdPriv, gMyIdPub, &retryWaitSec);
+                    mbedtls_platform_zeroize(cmd.pin, sizeof(cmd.pin));
 
                     if (ok) {
                         uint8_t storageKey[32];
                         gKeyStore.deriveStorageKey(gMyIdPriv, storageKey);
                         EncryptedChatStore::beginWithKey(storageKey);
-                        memset(storageKey, 0, sizeof(storageKey));
+                        mbedtls_platform_zeroize(storageKey, sizeof(storageKey));
 
                         gPairing.begin(
                             ESP.getEfuseMac(),
@@ -747,8 +778,40 @@ static void radioCryptoTask(void* /*param*/) {
                     }
 
                     UiEvent evt{};
-                    evt.type    = UiEventType::PIN_STATUS;
-                    evt.success = ok;
+                    evt.type         = UiEventType::PIN_STATUS;
+                    evt.retryWaitSec = retryWaitSec;
+                    evt.success      = ok;
+                    xQueueSend(gUiQueue, &evt, pdMS_TO_TICKS(50));
+                    break;
+                }
+
+                case RadioCmdType::LOCK_VAULT: {
+                    if (gRangeMode != RangeTestMode::OFF) {
+                        gRangeMode = RangeTestMode::OFF;
+                        gRangeAwaitingPong = false;
+                        if (gRangeSf != 9 || gRangeTxPowerDbm != 14) {
+                            applyLoraModulation(9, 14);
+                        }
+                    }
+                    for (auto& kv : gPeerCache) {
+                        mbedtls_platform_zeroize(&kv.second, sizeof(PeerRecord));
+                    }
+                    gPeerCache.clear();
+                    gDiscoveredNames.clear();
+                    gDiscoveryWindowUntilMs = 0;
+                    gNextBeaconMs           = 0;
+                    wasDiscoveryOpen        = false;
+
+                    gPairing.lock();
+                    gTransport.reset();
+                    EncryptedChatStore::lock();
+                    gKeyStore.lock();
+                    mbedtls_platform_zeroize(gMyIdPriv, sizeof(gMyIdPriv));
+                    mbedtls_platform_zeroize(gMyIdPub,  sizeof(gMyIdPub));
+
+                    UiEvent evt{};
+                    evt.type    = UiEventType::VAULT_LOCKED;
+                    evt.success = true;
                     xQueueSend(gUiQueue, &evt, pdMS_TO_TICKS(50));
                     break;
                 }

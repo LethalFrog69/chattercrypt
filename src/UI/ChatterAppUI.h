@@ -3,6 +3,7 @@
 #include <Arduino.h>
 #include <lvgl.h>
 #include <esp_system.h>
+#include <mbedtls/platform_util.h>
 #include <vector>
 #include <string>
 #include "AppEvents.h"
@@ -73,20 +74,49 @@ public:
         return (ta != nullptr && ta == _taPin);
     }
 
-    static void onPinResult(bool unlocked) {
-        if (_taPin) {
-            lv_textarea_set_text(_taPin, "");
-            updatePinDots();
-        }
+    static void onPinResult(bool unlocked, uint32_t retryWaitSec = 0) {
+        clearPinField();
         if (unlocked) {
             showHome();
             setStatusToast("Vault Unlocked (E2EE)", COL_EMERALD);
         } else {
             if (_lblPinStatus) {
                 lv_obj_set_style_text_color(_lblPinStatus, COL_CORAL, 0);
-                lv_label_set_text(_lblPinStatus, "Wrong PIN - Retry");
+                if (retryWaitSec > 0) {
+                    lv_label_set_text_fmt(_lblPinStatus, "Locked: wait %lus",
+                                          static_cast<unsigned long>(retryWaitSec));
+                } else {
+                    lv_label_set_text(_lblPinStatus, "Wrong PIN - Retry");
+                }
             }
         }
+    }
+
+    static void onVaultLocked() {
+        SasDialog::close();
+        _activePeerUid   = 0;
+        _discoveryActive = false;
+        _hasGlobalLink   = false;
+        _pendingBubbles.clear();
+        if (_chatHistory) {
+            lv_obj_clean(_chatHistory);
+        }
+        if (_taComposer) {
+            const char* txt = lv_textarea_get_text(_taComposer);
+            if (txt && txt[0] != '\0') {
+                mbedtls_platform_zeroize(const_cast<char*>(txt), strlen(txt));
+            }
+            lv_textarea_set_text(_taComposer, "");
+        }
+        _peers.clear();
+        rebuildPeerList();
+        refreshRfPills();
+        clearPinField();
+        if (_lblPinStatus) {
+            lv_obj_set_style_text_color(_lblPinStatus, COL_AMBER, 0);
+            lv_label_set_text(_lblPinStatus, "Vault Locked");
+        }
+        showPinScreen();
     }
 
     static void onDiscoveryState(bool active) {
@@ -396,6 +426,7 @@ private:
     static inline lv_obj_t*   _lblSetSleepVal  = nullptr;
     static inline lv_obj_t*   _lblSetPairVal   = nullptr;
     static inline lv_obj_t*   _lblSetSasVal    = nullptr;
+    static inline lv_obj_t*   _lblSetLockVal   = nullptr;
     static inline lv_obj_t*   _lblSetBeepVal   = nullptr;
     static inline lv_obj_t*   _lblSetStatus    = nullptr;
 
@@ -577,6 +608,16 @@ private:
         }
     }
 
+    static void clearPinField() {
+        if (!_taPin) return;
+        const char* txt = lv_textarea_get_text(_taPin);
+        if (txt && txt[0] != '\0') {
+            mbedtls_platform_zeroize(const_cast<char*>(txt), strlen(txt));
+        }
+        lv_textarea_set_text(_taPin, "");
+        updatePinDots();
+    }
+
     static void submitPin() {
         const char* p = lv_textarea_get_text(_taPin);
         if (!p || strlen(p) < 6) {
@@ -590,6 +631,8 @@ private:
         cmd.type = RadioCmdType::UNLOCK_WITH_PIN;
         strncpy(cmd.pin, p, sizeof(cmd.pin) - 1);
         xQueueSend(gRadioQueue, &cmd, pdMS_TO_TICKS(50));
+        mbedtls_platform_zeroize(cmd.pin, sizeof(cmd.pin));
+        clearPinField();
     }
 
     static void buildPinScreen() {
@@ -1809,6 +1852,11 @@ private:
         if (_lblSetSasVal) {
             lv_label_set_text_fmt(_lblSetSasVal, "%us", static_cast<unsigned int>(cfg.sasTimeoutSec));
         }
+        if (_lblSetLockVal) {
+            char buf[12];
+            AppSettings::formatAutoLockLabel(cfg.autoLockSec, buf, sizeof(buf));
+            lv_label_set_text(_lblSetLockVal, buf);
+        }
         if (_lblSetBeepVal) {
             lv_label_set_text(_lblSetBeepVal, cfg.msgBeep ? "ON" : "OFF");
             lv_obj_set_style_text_color(_lblSetBeepVal, cfg.msgBeep ? COL_EMERALD : COL_MUTED, 0);
@@ -2029,6 +2077,27 @@ private:
                              cfg.msgBeep ? COL_EMERALD : COL_MUTED);
         }, LV_EVENT_CLICKED, nullptr);
 
+        lv_obj_t* btnAutoLock = makeSettingToggleRow(_settingsList, "Auto-Lock", &_lblSetLockVal);
+        lv_obj_add_event_cb(btnAutoLock, [](lv_event_t*) {
+            AppSettingsData cfg = AppSettings::get();
+            cfg.autoLockSec = AppSettings::nextAutoLock(cfg.autoLockSec);
+            AppSettings::save(cfg);
+            refreshSettingsLabels();
+            setSettingsToast("Auto-lock updated", COL_CYAN);
+        }, LV_EVENT_CLICKED, nullptr);
+
+        lv_obj_t* lblLockNowVal = nullptr;
+        lv_obj_t* btnLockNow = makeSettingToggleRow(_settingsList, "Lock Now", &lblLockNowVal);
+        if (lblLockNowVal) {
+            lv_label_set_text(lblLockNowVal, LV_SYMBOL_RIGHT);
+            lv_obj_set_style_text_color(lblLockNowVal, COL_CORAL, 0);
+        }
+        lv_obj_add_event_cb(btnLockNow, [](lv_event_t*) {
+            RadioCmd cmd{};
+            cmd.type = RadioCmdType::LOCK_VAULT;
+            xQueueSend(gRadioQueue, &cmd, pdMS_TO_TICKS(50));
+        }, LV_EVENT_CLICKED, nullptr);
+
         // Bottom toast/hint bar (160x16)
         lv_obj_t* foot = makeBox(_scrSettings);
         lv_obj_set_size(foot, 160, 16);
@@ -2051,6 +2120,8 @@ private:
         lv_group_add_obj(_grpSettings, btnPair);
         lv_group_add_obj(_grpSettings, btnSas);
         lv_group_add_obj(_grpSettings, btnBeep);
+        lv_group_add_obj(_grpSettings, btnAutoLock);
+        lv_group_add_obj(_grpSettings, btnLockNow);
         lv_group_add_obj(_grpSettings, btnBack);
 
         refreshSettingsLabels();
