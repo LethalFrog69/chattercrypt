@@ -385,11 +385,6 @@ static void uiPowerTask(void* /*param*/) {
                     ChatterAppUI::addOrUpdatePeer(evt.peerUid, evt.nickname, evt.success);
                     break;
 
-                case UiEventType::RANGE_UPDATE:
-                    lastUserInputMs = millis();
-                    ChatterAppUI::onRangeUpdate(evt.range);
-                    break;
-
                 case UiEventType::LINK_QUALITY:
                     ChatterAppUI::onLinkQuality(evt.peerUid, evt.rssi10, evt.snr10);
                     break;

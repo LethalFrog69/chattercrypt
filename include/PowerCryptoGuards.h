@@ -59,6 +59,22 @@ public:
         if (_cpuBoostLock) esp_pm_lock_release(_cpuBoostLock);
     }
 
+    static void acquireAudioLock() {
+        if (!_audioNoSleepLock) {
+            esp_pm_lock_create(ESP_PM_NO_LIGHT_SLEEP, 0, "audio_nosleep", &_audioNoSleepLock);
+        }
+        if (!_audioApbLock) {
+            esp_pm_lock_create(ESP_PM_APB_FREQ_MAX, 0, "audio_apb", &_audioApbLock);
+        }
+        if (_audioNoSleepLock) esp_pm_lock_acquire(_audioNoSleepLock);
+        if (_audioApbLock)     esp_pm_lock_acquire(_audioApbLock);
+    }
+
+    static void releaseAudioLock() {
+        if (_audioApbLock)     esp_pm_lock_release(_audioApbLock);
+        if (_audioNoSleepLock) esp_pm_lock_release(_audioNoSleepLock);
+    }
+
     static void holdCliNoSleep(uint32_t durationMs) {
         if (!_cliNoSleepLock) {
             esp_pm_lock_create(ESP_PM_NO_LIGHT_SLEEP, 0, "cli_nosleep", &_cliNoSleepLock);
@@ -122,6 +138,8 @@ public:
 private:
     static inline SemaphoreHandle_t        _rngMutex         = nullptr;
     static inline esp_pm_lock_handle_t     _cpuBoostLock     = nullptr;
+    static inline esp_pm_lock_handle_t     _audioNoSleepLock = nullptr;
+    static inline esp_pm_lock_handle_t     _audioApbLock     = nullptr;
     static inline esp_pm_lock_handle_t     _cliNoSleepLock   = nullptr;
     static inline esp_pm_lock_handle_t     _cliApbLock       = nullptr;
     static inline esp_pm_lock_handle_t     _radioNoSleepLock = nullptr;
@@ -138,4 +156,9 @@ private:
 struct CryptoBoostGuard {
     CryptoBoostGuard()  { PowerCryptoGuards::acquireBoost(); }
     ~CryptoBoostGuard() { PowerCryptoGuards::releaseBoost(); }
+};
+
+struct AudioClockGuard {
+    AudioClockGuard()  { PowerCryptoGuards::acquireAudioLock(); }
+    ~AudioClockGuard() { PowerCryptoGuards::releaseAudioLock(); }
 };

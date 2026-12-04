@@ -53,36 +53,6 @@ static constexpr uint32_t BEACON_INTERVAL_MIN_MS    = 4500;
 static constexpr uint32_t BEACON_INTERVAL_JITTER_MS = 1500;
 static uint32_t           gNextBeaconMs             = 0;
 
-// Integrated Range Test state (wire-compatible with tools/range_test)
-static constexpr uint8_t kRangeBenchKey[32] = {
-    0x43, 0x68, 0x61, 0x74, 0x74, 0x65, 0x72, 0x32,
-    0x52, 0x61, 0x6E, 0x67, 0x65, 0x54, 0x65, 0x73,
-    0x74, 0x4B, 0x65, 0x79, 0x38, 0x36, 0x38, 0x4D,
-    0x48, 0x7A, 0x4C, 0x4C, 0x43, 0x43, 0x36, 0x38
-};
-
-struct __attribute__((packed)) RangePingPayload {
-    uint8_t  kind;     // 0x50 = PING, 0x51 = PONG
-    uint32_t seq;
-    int16_t  peerRssi; // dBm * 10
-    int16_t  peerSnr;  // dB * 10
-}; // 9 bytes
-
-struct __attribute__((packed)) RangeSealedFrame {
-    uint8_t nonce[12];
-    uint8_t cipher[sizeof(RangePingPayload)];
-    uint8_t tag[16];
-}; // 37 bytes on air
-
-static constexpr uint32_t RANGE_PONG_TIMEOUT_MS = 2500;
-static RangeTestMode gRangeMode         = RangeTestMode::OFF;
-static uint8_t       gRangeSf           = 9;
-static int8_t        gRangeTxPowerDbm   = 14;
-static bool          gRangeAwaitingPong = false;
-static uint32_t      gRangePingSentMs   = 0;
-static uint32_t      gRangeNextPingMs   = 0;
-static RangeStats    gRangeStats{};
-
 static bool isDiscoveryWindowOpen() {
     if (gDiscoveryWindowUntilMs == 0) return false;
     return static_cast<int32_t>(gDiscoveryWindowUntilMs - millis()) > 0;
@@ -170,68 +140,6 @@ static void sendDiscoveryBeacon() {
     gNextBeaconMs = millis() + BEACON_INTERVAL_MIN_MS + (esp_random() % BEACON_INTERVAL_JITTER_MS);
 }
 
-static bool sendRangeSealed(const RangePingPayload& plain) {
-    RangeSealedFrame frame{};
-    esp_fill_random(frame.nonce, sizeof(frame.nonce));
-
-    ChaChaPoly aead;
-    aead.setKey(kRangeBenchKey, sizeof(kRangeBenchKey));
-    aead.setIV(frame.nonce, sizeof(frame.nonce));
-    aead.encrypt(frame.cipher, reinterpret_cast<const uint8_t*>(&plain), sizeof(plain));
-    aead.computeTag(frame.tag, sizeof(frame.tag));
-    aead.clear();
-
-    return transmitRaw(reinterpret_cast<const uint8_t*>(&frame), sizeof(frame));
-}
-
-static bool openRangeSealed(const uint8_t* buf, size_t len, RangePingPayload& outPlain) {
-    if (len != sizeof(RangeSealedFrame)) return false;
-    RangeSealedFrame frame{};
-    memcpy(&frame, buf, sizeof(frame));
-
-    ChaChaPoly aead;
-    aead.setKey(kRangeBenchKey, sizeof(kRangeBenchKey));
-    aead.setIV(frame.nonce, sizeof(frame.nonce));
-    aead.decrypt(reinterpret_cast<uint8_t*>(&outPlain), frame.cipher, sizeof(outPlain));
-    bool ok = aead.checkTag(frame.tag, sizeof(frame.tag));
-    aead.clear();
-    return ok;
-}
-
-static void applyLoraModulation(uint8_t sf, int8_t txPowerDbm) {
-    sf = constrain(sf, static_cast<uint8_t>(7), static_cast<uint8_t>(9));
-    txPowerDbm = constrain(txPowerDbm, static_cast<int8_t>(2), static_cast<int8_t>(14));
-    gRangeSf = sf;
-    gRangeTxPowerDbm = txPowerDbm;
-    if (!gRadio) return;
-
-    gRadio->clearDio1Action();
-    gRadio->standby();
-    gRadio->setSpreadingFactor(sf);
-    gRadio->setOutputPower(txPowerDbm);
-    gRadio->setCurrentLimit(140.0f);
-    gRadio->forceLDRO(true);
-    gRadio->setDio1Action(onLoraDio1);
-    gRadio->startReceive();
-}
-
-static void resetRangeStats() {
-    gRangeStats = RangeStats{};
-    gRangeStats.mode       = gRangeMode;
-    gRangeStats.sf         = gRangeSf;
-    gRangeStats.txPowerDbm = gRangeTxPowerDbm;
-}
-
-static void emitRangeUpdate() {
-    gRangeStats.mode       = gRangeMode;
-    gRangeStats.sf         = gRangeSf;
-    gRangeStats.txPowerDbm = gRangeTxPowerDbm;
-    UiEvent evt{};
-    evt.type  = UiEventType::RANGE_UPDATE;
-    evt.range = gRangeStats;
-    xQueueSend(gUiQueue, &evt, pdMS_TO_TICKS(50));
-}
-
 static void emitLinkQuality(uint64_t peerUid, float rssi, float snr) {
     static UiEvent evt{};
     evt = UiEvent{};
@@ -240,44 +148,6 @@ static void emitLinkQuality(uint64_t peerUid, float rssi, float snr) {
     evt.rssi10  = static_cast<int16_t>(roundf(rssi * 10.0f));
     evt.snr10   = static_cast<int16_t>(roundf(snr  * 10.0f));
     xQueueSend(gUiQueue, &evt, pdMS_TO_TICKS(50));
-}
-
-static uint32_t nextRangeTimeoutMs() {
-    if (gRangeMode != RangeTestMode::TX_PING) return 0;
-    const uint32_t now = millis();
-    const uint32_t target = gRangeAwaitingPong
-        ? (gRangePingSentMs + RANGE_PONG_TIMEOUT_MS)
-        : gRangeNextPingMs;
-    int32_t rem = static_cast<int32_t>(target - now);
-    return (rem <= 0) ? 1 : static_cast<uint32_t>(rem);
-}
-
-static void updateRangeTest() {
-    if (gRangeMode != RangeTestMode::TX_PING || !gRadio || !gKeyStore.isUnlocked()) return;
-    const uint32_t now = millis();
-
-    if (gRangeAwaitingPong) {
-        if (static_cast<int32_t>(now - (gRangePingSentMs + RANGE_PONG_TIMEOUT_MS)) >= 0) {
-            gRangeAwaitingPong   = false;
-            gRangeStats.gotReply = false;
-            gRangeStats.rttMs    = 0;
-            gRangeNextPingMs     = now + 800;
-            Serial.printf("RANGE,TX,%lu,%u,%d,TIMEOUT\n",
-                          static_cast<unsigned long>(gRangeStats.seq),
-                          gRangeSf, gRangeTxPowerDbm);
-            emitRangeUpdate();
-        }
-        return;
-    }
-
-    if (static_cast<int32_t>(now - gRangeNextPingMs) >= 0) {
-        gRangeStats.seq++;
-        gRangeStats.txCount++;
-        RangePingPayload ping{ 0x50, gRangeStats.seq, 0, 0 };
-        gRangePingSentMs   = millis();
-        gRangeAwaitingPong = true;
-        sendRangeSealed(ping);
-    }
 }
 
 static bool sendEncryptedFrame(uint64_t peerUid, const uint8_t* plain, size_t len) {
@@ -380,51 +250,6 @@ static void handleIncomingLora() {
         Serial.println("[Radio] RX drop: locked");
 #endif
         return;
-    }
-
-    // 0. Integrated ChaCha20-Poly1305 Range Test Ping/Pong frames
-    if (gRangeMode != RangeTestMode::OFF && len == sizeof(RangeSealedFrame)) {
-        RangePingPayload rpkt{};
-        if (openRangeSealed(buf, len, rpkt)) {
-            if (gRangeMode == RangeTestMode::TX_PING &&
-                gRangeAwaitingPong &&
-                rpkt.kind == 0x51 &&
-                rpkt.seq == gRangeStats.seq) {
-                gRangeAwaitingPong     = false;
-                gRangeNextPingMs       = millis() + 1000;
-                gRangeStats.gotReply   = true;
-                gRangeStats.rxCount++;
-                gRangeStats.rttMs      = millis() - gRangePingSentMs;
-                gRangeStats.localRssi10 = static_cast<int16_t>(roundf(rxRssi * 10.0f));
-                gRangeStats.localSnr10  = static_cast<int16_t>(roundf(rxSnr  * 10.0f));
-                gRangeStats.peerRssi10  = rpkt.peerRssi;
-                gRangeStats.peerSnr10   = rpkt.peerSnr;
-                Serial.printf("RANGE,TX,%lu,%u,%d,%.1f,%.1f,%.1f,%.1f,%lu\n",
-                              static_cast<unsigned long>(rpkt.seq),
-                              gRangeSf, gRangeTxPowerDbm,
-                              rxRssi, rxSnr,
-                              rpkt.peerRssi / 10.0f, rpkt.peerSnr / 10.0f,
-                              static_cast<unsigned long>(gRangeStats.rttMs));
-                emitRangeUpdate();
-            } else if (gRangeMode == RangeTestMode::RX_PONG && rpkt.kind == 0x50) {
-                gRangeStats.seq         = rpkt.seq;
-                gRangeStats.rxCount++;
-                gRangeStats.gotReply    = true;
-                gRangeStats.localRssi10 = static_cast<int16_t>(roundf(rxRssi * 10.0f));
-                gRangeStats.localSnr10  = static_cast<int16_t>(roundf(rxSnr  * 10.0f));
-                vTaskDelay(pdMS_TO_TICKS(40));
-                RangePingPayload pong{
-                    0x51, rpkt.seq, gRangeStats.localRssi10, gRangeStats.localSnr10
-                };
-                sendRangeSealed(pong);
-                Serial.printf("RANGE,RX,%lu,%u,%d,%.1f,%.1f\n",
-                              static_cast<unsigned long>(rpkt.seq),
-                              gRangeSf, gRangeTxPowerDbm,
-                              rxRssi, rxSnr);
-                emitRangeUpdate();
-            }
-            return;
-        }
     }
 
     const uint8_t type = buf[0];
@@ -669,14 +494,12 @@ static void radioCryptoTask(void* /*param*/) {
         if (isDiscoveryWindowOpen() &&
             gNextBeaconMs != 0 &&
             gPairing.getState() == PairingManager::State::IDLE &&
-            gRangeMode == RangeTestMode::OFF &&
             static_cast<int32_t>(millis() - gNextBeaconMs) >= 0) {
             sendDiscoveryBeacon();
         }
 
         uint32_t transportMs = gTransport.nextTimeoutMs();
         uint32_t pairMs      = (gPairing.getState() == PairingManager::State::IDLE) ? 0 : 1000;
-        uint32_t rangeMs     = nextRangeTimeoutMs();
         uint32_t discMs      = 0;
         uint32_t beaconMs    = 0;
 
@@ -685,8 +508,7 @@ static void radioCryptoTask(void* /*param*/) {
             uint32_t rem = gDiscoveryWindowUntilMs - millis();
             discMs = (rem == 0) ? 1 : rem;
             if (gNextBeaconMs != 0 &&
-                gPairing.getState() == PairingManager::State::IDLE &&
-                gRangeMode == RangeTestMode::OFF) {
+                gPairing.getState() == PairingManager::State::IDLE) {
                 int32_t bRem = static_cast<int32_t>(gNextBeaconMs - millis());
                 beaconMs = (bRem <= 0) ? 1 : static_cast<uint32_t>(bRem);
             }
@@ -702,13 +524,11 @@ static void radioCryptoTask(void* /*param*/) {
 
         bool radioActive = discOpen ||
                            (gPairing.getState() != PairingManager::State::IDLE) ||
-                           (transportMs > 0) ||
-                           (gRangeMode != RangeTestMode::OFF);
+                           (transportMs > 0);
         PowerCryptoGuards::setRadioNoSleep(radioActive);
 
         uint32_t waitMs = transportMs;
         if (pairMs   > 0 && (waitMs == 0 || pairMs   < waitMs)) waitMs = pairMs;
-        if (rangeMs  > 0 && (waitMs == 0 || rangeMs  < waitMs)) waitMs = rangeMs;
         if (discMs   > 0 && (waitMs == 0 || discMs   < waitMs)) waitMs = discMs;
         if (beaconMs > 0 && (waitMs == 0 || beaconMs < waitMs)) waitMs = beaconMs;
         if (gKeyStore.isUnlocked() && (waitMs == 0 || waitMs > 250)) waitMs = 250;
@@ -786,13 +606,6 @@ static void radioCryptoTask(void* /*param*/) {
                 }
 
                 case RadioCmdType::LOCK_VAULT: {
-                    if (gRangeMode != RangeTestMode::OFF) {
-                        gRangeMode = RangeTestMode::OFF;
-                        gRangeAwaitingPong = false;
-                        if (gRangeSf != 9 || gRangeTxPowerDbm != 14) {
-                            applyLoraModulation(9, 14);
-                        }
-                    }
                     for (auto& kv : gPeerCache) {
                         mbedtls_platform_zeroize(&kv.second, sizeof(PeerRecord));
                     }
@@ -873,40 +686,10 @@ static void radioCryptoTask(void* /*param*/) {
                         xQueueSend(gUiQueue, &evt, pdMS_TO_TICKS(50));
                     }
                     break;
-
-                case RadioCmdType::RANGE_CONFIG: {
-                    if (!gKeyStore.isUnlocked()) break;
-                    const bool modeChanged = (cmd.rangeMode != gRangeMode);
-                    gRangeMode = cmd.rangeMode;
-                    gRangeAwaitingPong = false;
-
-                    if (gRangeMode == RangeTestMode::OFF) {
-                        if (gRangeSf != 9 || gRangeTxPowerDbm != 14) {
-                            applyLoraModulation(9, 14);
-                        }
-                        break;
-                    }
-
-                    uint8_t newSf  = (cmd.rangeSf >= 7 && cmd.rangeSf <= 9) ? cmd.rangeSf : gRangeSf;
-                    int8_t  newPwr = (cmd.rangeTxPowerDbm >= 2 && cmd.rangeTxPowerDbm <= 14)
-                                         ? cmd.rangeTxPowerDbm : gRangeTxPowerDbm;
-                    if (newSf != gRangeSf || newPwr != gRangeTxPowerDbm) {
-                        applyLoraModulation(newSf, newPwr);
-                    }
-                    if (cmd.rangeReset || modeChanged) {
-                        resetRangeStats();
-                    }
-                    if (gRangeMode == RangeTestMode::TX_PING) {
-                        gRangeNextPingMs = millis() + 150;
-                    }
-                    emitRangeUpdate();
-                    break;
-                }
             }
         }
 
         gTransport.update();
         gPairing.update();
-        updateRangeTest();
     }
 }

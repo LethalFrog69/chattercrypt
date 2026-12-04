@@ -4,6 +4,7 @@
 #include <LovyanGFX.hpp>
 #include <lvgl.h>
 #include "BoardPins.h"
+#include "PowerCryptoGuards.h"
 
 class ChatterLGFX : public lgfx::LGFX_Device {
     lgfx::Panel_ST7735S _panel;
@@ -129,12 +130,14 @@ public:
     }
 
     static void playMessageBeep() {
+        AudioClockGuard guard;
         playToneBurst(1760, 55);
         vTaskDelay(pdMS_TO_TICKS(20));
         playToneBurst(2349, 75);
     }
 
     static void playConfirmChirp() {
+        AudioClockGuard guard;
         playToneBurst(2093, 45);
     }
 
