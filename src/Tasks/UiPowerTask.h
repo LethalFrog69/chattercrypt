@@ -13,9 +13,11 @@
 #include "../Hardware/T9Keypad.h"
 #include "../UI/ChatterAppUI.h"
 
-static constexpr uint32_t SCREEN_SLEEP_MS  = 15000;
-static constexpr uint32_t BATTERY_POLL_MS  = 30000;
-static constexpr uint32_t IDLE_POLL_CAP_MS = 250;
+static constexpr uint32_t SCREEN_SLEEP_MS      = 15000;
+static constexpr uint32_t BATTERY_POLL_MS      = 30000;
+static constexpr uint32_t IDLE_POLL_CAP_MS     = 250;
+static constexpr uint32_t LOCK_HOLD_SHOW_MS    = 300;
+static constexpr uint32_t LOCK_HOLD_TRIGGER_MS = 1500;
 
 namespace {
 struct BatteryMonitorState {
@@ -265,11 +267,13 @@ static void pollSerialConsole(bool vaultUnlocked, uint32_t& lastUserInputMs) {
 #endif
 
 static void uiPowerTask(void* /*param*/) {
-    bool     displayAwake    = true;
-    bool     vaultUnlocked   = false;
-    uint32_t lastActivityMs  = millis();
-    uint32_t lastUserInputMs = lastActivityMs;
-    uint32_t lastBatteryMs   = 0;
+    bool     displayAwake      = true;
+    bool     vaultUnlocked     = false;
+    bool     rHoldOverlayShown = false;
+    uint32_t lastActivityMs    = millis();
+    uint32_t lastUserInputMs   = lastActivityMs;
+    uint32_t lastBatteryMs     = 0;
+    uint32_t rHoldStartMs      = 0;
     const BatteryMonitorState batState = initBatteryMonitor();
 
 #if CHATTER_DEBUG_CLI
@@ -419,6 +423,41 @@ static void uiPowerTask(void* /*param*/) {
 
         // 3. Periodic mutex-safe battery polling (Rev 0 / Rev 1 ADC1)
         const uint32_t now = millis();
+        const bool rHeld = vaultUnlocked &&
+                           ((DisplayAndKeypad::currentMask() & (1U << BoardPins::BTN_R)) != 0);
+        if (rHeld) {
+            if (rHoldStartMs == 0) {
+                rHoldStartMs = now;
+            } else {
+                const uint32_t heldMs = now - rHoldStartMs;
+                if (heldMs >= LOCK_HOLD_TRIGGER_MS) {
+                    rHoldStartMs      = 0;
+                    rHoldOverlayShown = false;
+                    vaultUnlocked     = false;
+                    ChatterAppUI::setLockHoldProgress(-1);
+                    RadioCmd lcmd{};
+                    lcmd.type = RadioCmdType::LOCK_VAULT;
+                    xQueueSend(gRadioQueue, &lcmd, pdMS_TO_TICKS(50));
+                    uiDirty = true;
+                } else if (heldMs >= LOCK_HOLD_SHOW_MS) {
+                    int pct = static_cast<int>(
+                        ((heldMs - LOCK_HOLD_SHOW_MS) * 100UL) /
+                        (LOCK_HOLD_TRIGGER_MS - LOCK_HOLD_SHOW_MS)
+                    );
+                    ChatterAppUI::setLockHoldProgress(pct);
+                    rHoldOverlayShown = true;
+                    uiDirty = true;
+                }
+            }
+        } else if (rHoldStartMs != 0 || rHoldOverlayShown) {
+            rHoldStartMs = 0;
+            if (rHoldOverlayShown) {
+                ChatterAppUI::setLockHoldProgress(-1);
+                rHoldOverlayShown = false;
+                uiDirty = true;
+            }
+        }
+
         if (displayAwake && (now - lastBatteryMs >= BATTERY_POLL_MS || lastBatteryMs == 0)) {
             int pct = readBatteryPercent(batState);
             if (pct >= 0) {
@@ -454,6 +493,7 @@ static void uiPowerTask(void* /*param*/) {
             uint32_t t9Ms = T9Keypad::msUntilCommit();
             if (t9Ms > 0 && t9Ms < nextMs) nextMs = t9Ms;
             uint32_t awakeMs = uiDirty ? 10 : nextMs;
+            if (rHoldStartMs != 0 && awakeMs > 30) awakeMs = 30;
             if (PowerCryptoGuards::isCliNoSleepHeld() && awakeMs > 50) awakeMs = 50;
             sleepTicks = pdMS_TO_TICKS(awakeMs);
         }

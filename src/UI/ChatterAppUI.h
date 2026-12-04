@@ -51,6 +51,7 @@ public:
         buildPeersScreen();
         buildChatScreen();
         buildSettingsScreen();
+        buildLockHoldOverlay();
         showPinScreen();
     }
 
@@ -90,6 +91,7 @@ public:
     }
 
     static void onVaultLocked() {
+        setLockHoldProgress(-1);
         SasDialog::close();
         _activePeerUid   = 0;
         _discoveryActive = false;
@@ -156,6 +158,22 @@ public:
 
         if (peerUid == _activePeerUid) {
             updateChatLinkMeter(true, rssi10);
+        }
+    }
+
+    static void setLockHoldProgress(int pct) {
+        if (!_lockOverlay) return;
+        if (pct < 0) {
+            lv_obj_add_flag(_lockOverlay, LV_OBJ_FLAG_HIDDEN);
+            if (_lockOverlayFill) lv_obj_set_width(_lockOverlayFill, 0);
+            return;
+        }
+        int clamped = constrain(pct, 0, 100);
+        lv_obj_clear_flag(_lockOverlay, LV_OBJ_FLAG_HIDDEN);
+        if (_lockOverlayFill) {
+            lv_obj_set_width(_lockOverlayFill, (clamped * 94) / 100);
+            lv_obj_set_style_bg_color(_lockOverlayFill,
+                                      (clamped >= 60) ? COL_CORAL : COL_AMBER, 0);
         }
     }
 
@@ -318,6 +336,8 @@ private:
     static inline lv_obj_t*   _lblMenuMsgsSub  = nullptr;
     static inline lv_obj_t*   _menuUnreadBadge = nullptr;
     static inline lv_obj_t*   _lblMenuUnread   = nullptr;
+    static inline lv_obj_t*   _lockOverlay     = nullptr;
+    static inline lv_obj_t*   _lockOverlayFill = nullptr;
 
     static inline lv_obj_t*   _settingsList    = nullptr;
     static inline lv_obj_t*   _taDevName       = nullptr;
@@ -515,6 +535,40 @@ private:
         xQueueSend(gRadioQueue, &cmd, pdMS_TO_TICKS(50));
         mbedtls_platform_zeroize(cmd.pin, sizeof(cmd.pin));
         clearPinField();
+    }
+
+    static void buildLockHoldOverlay() {
+        _lockOverlay = makeBox(lv_layer_top());
+        lv_obj_set_size(_lockOverlay, 118, 32);
+        lv_obj_align(_lockOverlay, LV_ALIGN_CENTER, 0, 0);
+        lv_obj_clear_flag(_lockOverlay, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_style_bg_color(_lockOverlay, lv_color_hex(0x0F172A), 0);
+        lv_obj_set_style_border_color(_lockOverlay, COL_CORAL, 0);
+        lv_obj_set_style_border_width(_lockOverlay, 2, 0);
+        lv_obj_set_style_radius(_lockOverlay, 7, 0);
+        lv_obj_add_flag(_lockOverlay, LV_OBJ_FLAG_HIDDEN);
+
+        lv_obj_t* lbl = lv_label_create(_lockOverlay);
+        lv_label_set_text(lbl, "HOLD TO LOCK");
+        lv_obj_set_style_text_font(lbl, &lv_font_montserrat_10, 0);
+        lv_obj_set_style_text_color(lbl, COL_CORAL, 0);
+        lv_obj_align(lbl, LV_ALIGN_TOP_MID, 0, 4);
+
+        lv_obj_t* barShell = makeBox(_lockOverlay);
+        lv_obj_set_size(barShell, 98, 6);
+        lv_obj_align(barShell, LV_ALIGN_BOTTOM_MID, 0, -5);
+        lv_obj_clear_flag(barShell, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_style_bg_color(barShell, COL_BG, 0);
+        lv_obj_set_style_border_color(barShell, COL_BORDER, 0);
+        lv_obj_set_style_border_width(barShell, 1, 0);
+        lv_obj_set_style_radius(barShell, 3, 0);
+
+        _lockOverlayFill = makeBox(barShell);
+        lv_obj_set_size(_lockOverlayFill, 0, 4);
+        lv_obj_set_pos(_lockOverlayFill, 1, 1);
+        lv_obj_clear_flag(_lockOverlayFill, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_style_bg_color(_lockOverlayFill, COL_AMBER, 0);
+        lv_obj_set_style_radius(_lockOverlayFill, 2, 0);
     }
 
     static void buildPinScreen() {
