@@ -10,11 +10,11 @@ This guide uses the standalone **`range_test`** environment on both units:
 
 ## 1. Flash Both Units with `range_test`
 
-Open PowerShell in `c:\Local\Development\PlatformIO\Chatter` and run:
+Open a terminal in the repository root and run:
 
 ```powershell
-C:\Users\letha\.platformio\penv\Scripts\pio.exe run -e range_test -t upload --upload-port COM16
-C:\Users\letha\.platformio\penv\Scripts\pio.exe run -e range_test -t upload --upload-port COM17
+pio run -e range_test -t upload --upload-port COM16
+pio run -e range_test -t upload --upload-port COM17
 ```
 
 Wait until both finish with `[SUCCESS]`.
@@ -27,7 +27,7 @@ Wait until both finish with `[SUCCESS]`.
 2. Start the logger in PowerShell:
 
 ```powershell
-C:\Users\letha\.platformio\penv\Scripts\python.exe tools\log_range_walk.py COM16
+python tools\log_range_walk.py COM16
 ```
 
 It creates a timestamped file `range_walk_<YYYYMMDD_HHMMSS>.csv` in the repo root and prints every packet with wall-clock timestamps.
@@ -55,6 +55,6 @@ It creates a timestamped file `range_walk_<YYYYMMDD_HHMMSS>.csv` in the repo roo
 When you're ready to go back to E2EE messaging, re-flash **`chatter2`** (NVS/keys remain preserved):
 
 ```powershell
-C:\Users\letha\.platformio\penv\Scripts\pio.exe run -e chatter2 -t upload --upload-port COM17
-C:\Users\letha\.platformio\penv\Scripts\pio.exe run -e chatter2_debug -t upload --upload-port COM16
+pio run -e chatter2 -t upload --upload-port COM17
+pio run -e chatter2_debug -t upload --upload-port COM16
 ```

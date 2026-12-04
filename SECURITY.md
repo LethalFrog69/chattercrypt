@@ -1,6 +1,6 @@
 # Security Model & Hardening Guide
 
-**Chatter 2.0 Secure (`chatter2-secure`)** is a hobbyist end-to-end encrypted (E2EE) LoRa messenger for the CircuitMess Chatter 2.0 (ESP32-WROOM-32 + SX1262/LLCC68). This document describes what the firmware protects against, its known design trade-offs, and how to enable hardware-level Flash Encryption and Secure Boot V2 if you deploy devices outside a hobbyist setting.
+**ChatterCrypt (`chattercrypt`)** is a hobbyist end-to-end encrypted (E2EE) LoRa messenger for the CircuitMess Chatter 2.0 (ESP32-WROOM-32 + SX1262/LLCC68). This document describes what the firmware protects against, its known design trade-offs, and how to enable hardware-level Flash Encryption and Secure Boot V2 if you deploy devices outside a hobbyist setting.
 
 ---
 

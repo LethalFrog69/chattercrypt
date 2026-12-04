@@ -1,4 +1,4 @@
-# Chatter 2.0 Secure LoRa Messenger (`chatter2-secure`)
+# ChatterCrypt — Secure LoRa Messenger for Chatter 2.0
 
 A dual-core, end-to-end encrypted (E2EE) 868 MHz LoRa messenger firmware for the **CircuitMess Chatter 2.0** (ESP32-WROOM-32 + Semtech SX1262 / LLCC68), built with **PlatformIO** (hybrid `arduino, espidf` framework), **LittleFS**, Dynamic Frequency Scaling (40–240 MHz), and tickless light sleep.
 
@@ -86,6 +86,9 @@ See [SECURITY.md](SECURITY.md) for the full threat model, limitations, and optio
 ### Build Commands
 
 ```powershell
+git clone https://github.com/LethalFrog69/chattercrypt.git
+cd chattercrypt
+
 # Release firmware (default)
 pio run -e chatter2
 
@@ -170,8 +173,9 @@ Connect at **`115200` baud** (`pio device monitor -b 115200 -p COM16`):
 ## 7. Project Structure
 
 ```text
-Chatter/
+chattercrypt/
 ├── .github/workflows/build.yml      # CI build for all 4 PlatformIO environments
+├── LICENSE                          # MIT License
 ├── platformio.ini                   # Pinned platform/library versions & build envs
 ├── partitions.csv                   # 4MB flash layout (nvs, otadata, app0, LittleFS)
 ├── sdkconfig.defaults               # DFS, tickless light sleep, HW SHA/AES, BT off
@@ -211,3 +215,9 @@ Chatter/
 ```
 
 See [REFERENCES.md](REFERENCES.md) for upstream libraries, datasheets, and protocol RFCs.
+
+---
+
+## 8. License
+
+Released under the [MIT License](LICENSE).
