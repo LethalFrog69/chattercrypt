@@ -34,7 +34,8 @@ public:
 
     static bool appendMessage(uint64_t peerUid, bool outgoing,
                               const uint8_t* text, size_t len) {
-        if (!_ready || !_mutex || len == 0 || len > MAX_APP_MSG_LEN) return false;
+        if (!_ready || !_mutex || len == 0 || len > MAX_APP_MSG_LEN ||
+            peerUid == 0 || (peerUid >> 48) != 0) return false;
         if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(500)) != pdTRUE) return false;
 
         char path[32];
@@ -84,7 +85,8 @@ public:
 
     static std::vector<ChatRecord> loadRecent(uint64_t peerUid, size_t maxCount = 20) {
         std::vector<ChatRecord> results;
-        if (!_ready || !_mutex || xSemaphoreTake(_mutex, pdMS_TO_TICKS(500)) != pdTRUE) {
+        if (!_ready || !_mutex || peerUid == 0 || (peerUid >> 48) != 0 ||
+            xSemaphoreTake(_mutex, pdMS_TO_TICKS(500)) != pdTRUE) {
             return results;
         }
 

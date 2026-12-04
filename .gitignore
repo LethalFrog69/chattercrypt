@@ -3,3 +3,6 @@
 managed_components/
 sdkconfig.*
 !sdkconfig.defaults
+range_walk_*.csv
+range_walk_*_map.html
+*.gpx

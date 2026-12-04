@@ -157,8 +157,12 @@ public:
                                strlen(kLabel), outStorageKey) == 0;
     }
 
+    static constexpr bool isValidUid(uint64_t uid) {
+        return uid != 0 && (uid >> 48) == 0;
+    }
+
     bool savePeer(uint64_t peerUid, const PeerRecord& rec) {
-        if (!_unlocked) return false;
+        if (!_unlocked || !isValidUid(peerUid)) return false;
         char key[15];
         formatPeerKey(peerUid, key);
 
@@ -183,7 +187,7 @@ public:
     }
 
     bool loadPeer(uint64_t peerUid, PeerRecord& outRec) {
-        if (!_unlocked) return false;
+        if (!_unlocked || !isValidUid(peerUid)) return false;
         char key[15];
         formatPeerKey(peerUid, key);
 
@@ -245,6 +249,7 @@ public:
     }
 
     void registerPeerInIndex(uint64_t peerUid) {
+        if (!isValidUid(peerUid)) return;
         char hexUid[13];
         snprintf(hexUid, sizeof(hexUid), "%012llx",
                  (unsigned long long)(peerUid & 0xFFFFFFFFFFFFULL));
@@ -261,7 +266,7 @@ public:
     }
 
     bool savePeerName(uint64_t peerUid, const char* name) {
-        if (!_unlocked || !name || !name[0]) return false;
+        if (!_unlocked || !isValidUid(peerUid) || !name || !name[0]) return false;
         char key[15];
         snprintf(key, sizeof(key), "n%012llx",
                  static_cast<unsigned long long>(peerUid & 0xFFFFFFFFFFFFULL));
@@ -276,6 +281,7 @@ public:
     bool loadPeerName(uint64_t peerUid, char* outName, size_t maxLen) {
         if (!_unlocked || !outName || maxLen == 0) return false;
         outName[0] = '\0';
+        if (!isValidUid(peerUid)) return false;
         char key[15];
         snprintf(key, sizeof(key), "n%012llx",
                  static_cast<unsigned long long>(peerUid & 0xFFFFFFFFFFFFULL));

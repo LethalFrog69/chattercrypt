@@ -2,6 +2,7 @@
 
 #include <Arduino.h>
 #include <Ed25519.h>
+#include "AppSettings.h"
 #include "PowerCryptoGuards.h"
 
 class DiscoveryBeacon {
@@ -38,9 +39,19 @@ public:
         if (len != sizeof(BeaconPacket) || data[0] != PKT_BEACON) return false;
         memcpy(&outPkt, data, sizeof(BeaconPacket));
 
+        if (outPkt.senderUid == 0 || (outPkt.senderUid >> 48) != 0) return false;
+
         CryptoBoostGuard boost;
         constexpr size_t kSignedLen = offsetof(BeaconPacket, signature);
-        return Ed25519::verify(outPkt.signature, outPkt.ed25519Pub,
-                               reinterpret_cast<const uint8_t*>(&outPkt), kSignedLen);
+        if (!Ed25519::verify(outPkt.signature, outPkt.ed25519Pub,
+                             reinterpret_cast<const uint8_t*>(&outPkt), kSignedLen)) {
+            return false;
+        }
+
+        char rawName[sizeof(outPkt.nickname) + 1]{};
+        memcpy(rawName, outPkt.nickname, sizeof(outPkt.nickname));
+        rawName[sizeof(outPkt.nickname)] = '\0';
+        AppSettings::sanitizeName(rawName, outPkt.nickname, outPkt.senderUid);
+        return true;
     }
 };

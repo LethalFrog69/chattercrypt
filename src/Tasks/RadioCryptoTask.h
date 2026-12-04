@@ -431,15 +431,21 @@ static void handleIncomingLora() {
             return;
         }
         if (pkt.senderUid != ESP.getEfuseMac()) {
-            gDiscoveredNames[pkt.senderUid] = pkt.nickname;
             PeerRecord pairedRec{};
             if (getCachedPeer(pkt.senderUid, pairedRec)) {
+                if (memcmp(pkt.ed25519Pub, pairedRec.ed25519Pub, 32) != 0) {
+                    Serial.printf("[Radio] Beacon rejected: key mismatch for paired peer %04X\n",
+                                  static_cast<unsigned int>((pkt.senderUid >> 32) & 0xFFFF));
+                    return;
+                }
                 gKeyStore.savePeerName(pkt.senderUid, pkt.nickname);
             }
+            gDiscoveredNames[pkt.senderUid] = pkt.nickname;
             UiEvent evt{};
             evt.type    = UiEventType::PEER_DISCOVERED;
             evt.peerUid = pkt.senderUid;
             strncpy(evt.nickname, pkt.nickname, sizeof(evt.nickname) - 1);
+            evt.nickname[sizeof(evt.nickname) - 1] = '\0';
             xQueueSend(gUiQueue, &evt, pdMS_TO_TICKS(50));
             emitLinkQuality(pkt.senderUid, rxRssi, rxSnr);
         }
@@ -470,14 +476,19 @@ static void handleIncomingLora() {
     // 3. Encrypted Chat Chunks & ACKs (0xB1)
     if (type == PKT_ENCRYPTED_CHAT && len >= 1 + ChatterCrypto::OVERHEAD) {
         uint64_t senderUid = 0;
-        memcpy(&senderUid, buf + 1, sizeof(senderUid));
+        memcpy(&senderUid,
+               buf + 1 + offsetof(ChatterCrypto::PacketHeader, senderUid),
+               sizeof(senderUid));
+        if (!PeerKeyStore::isValidUid(senderUid)) return;
 
         PeerRecord peer{};
         if (!getCachedPeer(senderUid, peer)) return;
 
         // Peek incoming counter before deriving epoch key
         uint32_t incomingCtr = 0;
-        memcpy(&incomingCtr, buf + 1 + 16, sizeof(incomingCtr));
+        memcpy(&incomingCtr,
+               buf + 1 + offsetof(ChatterCrypto::PacketHeader, msgCounter),
+               sizeof(incomingCtr));
         if (incomingCtr <= peer.rxCounter) return;
 
         uint8_t msgKey[ChatterCrypto::KEY_SIZE];

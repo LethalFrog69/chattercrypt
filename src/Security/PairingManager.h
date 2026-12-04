@@ -55,6 +55,7 @@ public:
     }
 
     bool startPairing(uint64_t targetUid) {
+        if (!PeerKeyStore::isValidUid(targetUid)) return false;
         CryptoBoostGuard boost;
         reset();
         _isInitiator = true;
@@ -91,6 +92,10 @@ public:
 
         PairPacket pkt{};
         memcpy(&pkt, data, sizeof(PairPacket));
+
+        if (!PeerKeyStore::isValidUid(pkt.senderUid) || !PeerKeyStore::isValidUid(pkt.targetUid)) {
+            return;
+        }
 
         if (pkt.targetUid != _myUid) return;
 
@@ -203,9 +208,23 @@ private:
         return true;
     }
 
+    bool isIdentityKeyConflict(uint64_t peerUid, const uint8_t candidatePub[32]) {
+        if (!_store) return false;
+        PeerRecord existing{};
+        if (!_store->loadPeer(peerUid, existing) || !existing.verified) {
+            return false;
+        }
+        return memcmp(existing.ed25519Pub, candidatePub, 32) != 0;
+    }
+
     void handleHello(const PairPacket& pkt) {
         CryptoBoostGuard boost;
         if (!verifyPacket(pkt, nullptr)) return;
+        if (isIdentityKeyConflict(pkt.senderUid, pkt.ed25519Pub)) {
+            Serial.printf("[Pair] Rejected HELLO: pinned key mismatch for %04X\n",
+                          static_cast<unsigned int>((pkt.senderUid >> 32) & 0xFFFF));
+            return;
+        }
 
         reset();
         _isInitiator = false;
@@ -249,6 +268,13 @@ private:
     void handleAck(const PairPacket& pkt) {
         CryptoBoostGuard boost;
         if (!verifyPacket(pkt, _nonceA)) return;
+        if (isIdentityKeyConflict(_peerUid, pkt.ed25519Pub)) {
+            Serial.printf("[Pair] Rejected ACK: pinned key mismatch for %04X\n",
+                          static_cast<unsigned int>((_peerUid >> 32) & 0xFFFF));
+            sendAbort();
+            fail();
+            return;
+        }
 
         memcpy(_peerIdPub, pkt.ed25519Pub, 32);
         memcpy(_nonceB, pkt.nonce, 16);
@@ -399,6 +425,12 @@ private:
         rec.verified         = 1;
 
         uint64_t savedUid = _peerUid;
+        if (isIdentityKeyConflict(savedUid, _peerIdPub)) {
+            Serial.printf("[Pair] Blocked commit: pinned key mismatch for %04X\n",
+                          static_cast<unsigned int>((savedUid >> 32) & 0xFFFF));
+            fail();
+            return;
+        }
         bool saved = _store->savePeer(savedUid, rec);
         if (saved) _store->registerPeerInIndex(savedUid);
         reset();

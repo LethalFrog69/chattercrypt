@@ -22,6 +22,23 @@ public:
                  static_cast<unsigned int>((uid >> 32) & 0xFFFF));
     }
 
+    static void sanitizeName(const char* raw, char out[16], uint64_t uid) {
+        String s(raw ? raw : "");
+        s.trim();
+        String clean;
+        for (size_t i = 0; i < s.length() && clean.length() < 15; i++) {
+            char c = s[i];
+            if (c >= 32 && c <= 126) clean += c;
+        }
+        clean.trim();
+        if (clean.length() == 0) {
+            defaultName(uid, out);
+        } else {
+            memset(out, 0, 16);
+            strncpy(out, clean.c_str(), 15);
+        }
+    }
+
     static void load(uint64_t myUid) {
         _myUid = myUid;
         AppSettingsData cfg{};
@@ -114,23 +131,6 @@ private:
     static inline portMUX_TYPE    _mux  = portMUX_INITIALIZER_UNLOCKED;
     static inline uint64_t        _myUid = 0;
     static inline AppSettingsData _data{};
-
-    static void sanitizeName(const char* raw, char out[16], uint64_t uid) {
-        String s(raw ? raw : "");
-        s.trim();
-        String clean;
-        for (size_t i = 0; i < s.length() && clean.length() < 15; i++) {
-            char c = s[i];
-            if (c >= 32 && c <= 126) clean += c;
-        }
-        clean.trim();
-        if (clean.length() == 0) {
-            defaultName(uid, out);
-        } else {
-            memset(out, 0, 16);
-            strncpy(out, clean.c_str(), 15);
-        }
-    }
 
     static uint16_t clampSleep(uint16_t v) {
         return (v == 0 || v == 15 || v == 30 || v == 60 || v == 120) ? v : 15;
