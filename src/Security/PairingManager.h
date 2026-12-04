@@ -14,6 +14,7 @@ public:
     enum class State : uint8_t {
         IDLE,
         INITIATOR_WAIT_ACK,
+        RESPONDER_WAIT_REVEAL,
         AWAITING_USER_SAS,
         WAIT_PEER_CONFIRM,
         PAIRED,
@@ -24,8 +25,14 @@ public:
         PAIR_HELLO   = 0xA1,
         PAIR_ACK     = 0xA2,
         PAIR_CONFIRM = 0xA3,
-        PAIR_ABORT   = 0xA4
+        PAIR_ABORT   = 0xA4,
+        PAIR_REVEAL  = 0xA5
     };
+
+    static constexpr bool isPairPacket(uint8_t t) {
+        return t == PAIR_HELLO || t == PAIR_ACK || t == PAIR_REVEAL ||
+               t == PAIR_CONFIRM || t == PAIR_ABORT;
+    }
 
     struct __attribute__((packed)) PairPacket {
         uint8_t  type;
@@ -72,7 +79,7 @@ public:
         pkt.senderUid = _myUid;
         pkt.targetUid = targetUid;
         memcpy(pkt.ed25519Pub, _myIdPub, 32);
-        memcpy(pkt.x25519Pub, _myEphPub, 32);
+        computeCommitment(_myUid, targetUid, _myIdPub, _myEphPub, _nonceA, pkt.x25519Pub);
         memcpy(pkt.nonce, _nonceA, 16);
 
         signPacket(pkt, nullptr);
@@ -100,7 +107,26 @@ public:
         if (pkt.targetUid != _myUid) return;
 
         if (pkt.type == PAIR_ABORT) {
-            if (pkt.senderUid == _peerUid) fail();
+            if (_state == State::IDLE || _state == State::PAIRED || _state == State::FAILED) {
+                return;
+            }
+            if (pkt.senderUid != _peerUid) return;
+            CryptoBoostGuard boost;
+            if (_state == State::INITIATOR_WAIT_ACK) {
+                if (isIdentityKeyConflict(_peerUid, pkt.ed25519Pub)) return;
+                if (!verifyPacket(pkt, _nonceA)) {
+                    Serial.println("[Pair] Ignored forged PAIR_ABORT");
+                    return;
+                }
+            } else {
+                if (memcmp(pkt.ed25519Pub, _peerIdPub, 32) != 0) return;
+                const uint8_t* expectedBind = _isInitiator ? _nonceA : _nonceB;
+                if (!verifyPacket(pkt, expectedBind)) {
+                    Serial.println("[Pair] Ignored forged PAIR_ABORT");
+                    return;
+                }
+            }
+            fail();
             return;
         }
 
@@ -111,6 +137,10 @@ public:
 
             case State::INITIATOR_WAIT_ACK:
                 if (pkt.type == PAIR_ACK && pkt.senderUid == _peerUid) handleAck(pkt);
+                break;
+
+            case State::RESPONDER_WAIT_REVEAL:
+                if (pkt.type == PAIR_REVEAL && pkt.senderUid == _peerUid) handleReveal(pkt);
                 break;
 
             case State::AWAITING_USER_SAS:
@@ -151,7 +181,11 @@ public:
 
     void update() {
         if (_state == State::IDLE || _state == State::PAIRED || _state == State::FAILED) return;
-        if (millis() - _lastEventMs > _timeoutMs) {
+        const uint32_t limitMs =
+            (_state == State::INITIATOR_WAIT_ACK || _state == State::RESPONDER_WAIT_REVEAL)
+                ? HANDSHAKE_STEP_TIMEOUT_MS
+                : _timeoutMs;
+        if (millis() - _lastEventMs > limitMs) {
             sendAbort();
             fail();
         }
@@ -168,6 +202,7 @@ public:
         memset(_myEphPriv,  0, sizeof(_myEphPriv));
         memset(_myEphPub,   0, sizeof(_myEphPub));
         memset(_peerIdPub,  0, sizeof(_peerIdPub));
+        memset(_peerCommit, 0, sizeof(_peerCommit));
         memset(_pendingTxKey, 0, sizeof(_pendingTxKey));
         memset(_pendingRxKey, 0, sizeof(_pendingRxKey));
         memset(_nonceA,     0, sizeof(_nonceA));
@@ -175,7 +210,8 @@ public:
     }
 
 private:
-    static constexpr uint32_t TIMEOUT_MS = 90000;
+    static constexpr uint32_t TIMEOUT_MS                = 90000;
+    static constexpr uint32_t HANDSHAKE_STEP_TIMEOUT_MS = 12000;
 
     uint64_t      _myUid = 0;
     PeerKeyStore* _store = nullptr;
@@ -197,10 +233,29 @@ private:
 
     uint64_t _peerUid = 0;
     uint8_t  _peerIdPub[32]{};
+    uint8_t  _peerCommit[32]{};
     uint8_t  _pendingTxKey[32]{};
     uint8_t  _pendingRxKey[32]{};
     uint8_t  _nonceA[16]{};
     uint8_t  _nonceB[16]{};
+
+    static void computeCommitment(uint64_t initiatorUid, uint64_t responderUid,
+                                  const uint8_t initiatorIdPub[32],
+                                  const uint8_t ephPub[32],
+                                  const uint8_t nonceA[16],
+                                  uint8_t outCommit[32]) {
+        mbedtls_sha256_context sha;
+        mbedtls_sha256_init(&sha);
+        mbedtls_sha256_starts_ret(&sha, 0);
+        mbedtls_sha256_update_ret(&sha, reinterpret_cast<const uint8_t*>("Chatter2-Commit"), 15);
+        mbedtls_sha256_update_ret(&sha, reinterpret_cast<const uint8_t*>(&initiatorUid), 8);
+        mbedtls_sha256_update_ret(&sha, reinterpret_cast<const uint8_t*>(&responderUid), 8);
+        mbedtls_sha256_update_ret(&sha, initiatorIdPub, 32);
+        mbedtls_sha256_update_ret(&sha, ephPub, 32);
+        mbedtls_sha256_update_ret(&sha, nonceA, 16);
+        mbedtls_sha256_finish_ret(&sha, outCommit);
+        mbedtls_sha256_free(&sha);
+    }
 
     static bool generateEphemeral(uint8_t priv[32], uint8_t pub[32]) {
         if (!PowerCryptoGuards::fillHardwareRandom(priv, 32)) return false;
@@ -229,18 +284,12 @@ private:
         reset();
         _isInitiator = false;
         _peerUid     = pkt.senderUid;
-        memcpy(_peerIdPub, pkt.ed25519Pub, 32);
-        memcpy(_nonceA, pkt.nonce, 16);
+        memcpy(_peerIdPub,  pkt.ed25519Pub, 32);
+        memcpy(_peerCommit, pkt.x25519Pub,  32);
+        memcpy(_nonceA,     pkt.nonce,      16);
 
         if (!generateEphemeral(_myEphPriv, _myEphPub) ||
             !PowerCryptoGuards::fillHardwareRandom(_nonceB, sizeof(_nonceB))) {
-            sendAbort();
-            fail();
-            return;
-        }
-
-        uint32_t sasCode = 0;
-        if (!deriveSessionAndSas(pkt.x25519Pub, sasCode)) {
             sendAbort();
             fail();
             return;
@@ -260,9 +309,8 @@ private:
             return;
         }
 
-        _state       = State::AWAITING_USER_SAS;
+        _state       = State::RESPONDER_WAIT_REVEAL;
         _lastEventMs = millis();
-        if (_onSas) _onSas(_peerUid, sasCode);
     }
 
     void handleAck(const PairPacket& pkt) {
@@ -278,6 +326,51 @@ private:
 
         memcpy(_peerIdPub, pkt.ed25519Pub, 32);
         memcpy(_nonceB, pkt.nonce, 16);
+
+        uint32_t sasCode = 0;
+        if (!deriveSessionAndSas(pkt.x25519Pub, sasCode)) {
+            sendAbort();
+            fail();
+            return;
+        }
+
+        PairPacket rev{};
+        rev.type      = PAIR_REVEAL;
+        rev.senderUid = _myUid;
+        rev.targetUid = _peerUid;
+        memcpy(rev.ed25519Pub, _myIdPub, 32);
+        memcpy(rev.x25519Pub, _myEphPub, 32);
+        memcpy(rev.nonce, _nonceA, 16);
+        signPacket(rev, _nonceB);
+        if (!_send(reinterpret_cast<const uint8_t*>(&rev), sizeof(rev))) {
+            fail();
+            return;
+        }
+
+        _state       = State::AWAITING_USER_SAS;
+        _lastEventMs = millis();
+        if (_onSas) _onSas(_peerUid, sasCode);
+    }
+
+    void handleReveal(const PairPacket& pkt) {
+        CryptoBoostGuard boost;
+        if (memcmp(pkt.ed25519Pub, _peerIdPub, 32) != 0) return;
+        if (memcmp(pkt.nonce, _nonceA, 16) != 0) return;
+        if (!verifyPacket(pkt, _nonceB)) return;
+
+        uint8_t expectedCommit[32]{};
+        computeCommitment(_peerUid, _myUid, _peerIdPub, pkt.x25519Pub, _nonceA, expectedCommit);
+        uint8_t cdiff = 0;
+        for (size_t i = 0; i < 32; i++) {
+            cdiff |= static_cast<uint8_t>(expectedCommit[i] ^ _peerCommit[i]);
+        }
+        if (cdiff != 0) {
+            Serial.printf("[Pair] Rejected REVEAL: commitment mismatch for %04X\n",
+                          static_cast<unsigned int>((_peerUid >> 32) & 0xFFFF));
+            sendAbort();
+            fail();
+            return;
+        }
 
         uint32_t sasCode = 0;
         if (!deriveSessionAndSas(pkt.x25519Pub, sasCode)) {
@@ -348,10 +441,14 @@ private:
         mbedtls_sha256_context sha;
         mbedtls_sha256_init(&sha);
         mbedtls_sha256_starts_ret(&sha, 0);
-        mbedtls_sha256_update_ret(&sha, reinterpret_cast<const uint8_t*>("Chatter2-SAS"), 12);
-        mbedtls_sha256_update_ret(&sha, lowId,  32);
-        mbedtls_sha256_update_ret(&sha, highId, 32);
-        mbedtls_sha256_update_ret(&sha, shared, 32);
+        mbedtls_sha256_update_ret(&sha, reinterpret_cast<const uint8_t*>("Chatter2-SAS-v2"), 15);
+        mbedtls_sha256_update_ret(&sha, reinterpret_cast<const uint8_t*>(&lowUid),  8);
+        mbedtls_sha256_update_ret(&sha, reinterpret_cast<const uint8_t*>(&highUid), 8);
+        mbedtls_sha256_update_ret(&sha, lowId,   32);
+        mbedtls_sha256_update_ret(&sha, highId,  32);
+        mbedtls_sha256_update_ret(&sha, _nonceA, 16);
+        mbedtls_sha256_update_ret(&sha, _nonceB, 16);
+        mbedtls_sha256_update_ret(&sha, shared,  32);
         mbedtls_sha256_finish_ret(&sha, sasDigest);
         mbedtls_sha256_free(&sha);
 
@@ -405,10 +502,19 @@ private:
 
     void sendAbort() {
         if (_peerUid == 0) return;
+        CryptoBoostGuard boost;
         PairPacket pkt{};
         pkt.type      = PAIR_ABORT;
         pkt.senderUid = _myUid;
         pkt.targetUid = _peerUid;
+        memcpy(pkt.ed25519Pub, _myIdPub, 32);
+        memcpy(pkt.nonce, _isInitiator ? _nonceA : _nonceB, 16);
+        const uint8_t* peerNonce = _isInitiator ? _nonceB : _nonceA;
+        bool hasPeerNonce = false;
+        for (size_t i = 0; i < 16; i++) {
+            if (peerNonce[i] != 0) { hasPeerNonce = true; break; }
+        }
+        signPacket(pkt, hasPeerNonce ? peerNonce : nullptr);
         _send(reinterpret_cast<const uint8_t*>(&pkt), sizeof(pkt));
     }
 

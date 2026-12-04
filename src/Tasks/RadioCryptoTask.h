@@ -46,7 +46,8 @@ static uint8_t           gMyIdPub[32]{};
 static std::unordered_map<uint64_t, PeerRecord>  gPeerCache;
 static std::unordered_map<uint64_t, std::string> gDiscoveredNames;
 static uint32_t gDiscoveryWindowUntilMs = 0;
-static uint32_t gLastSigVerifyMs        = 0;
+static uint32_t gLastBeaconVerifyMs     = 0;
+static uint32_t gLastPairVerifyMs       = 0;
 static constexpr uint32_t BEACON_INTERVAL_MIN_MS    = 4500;
 static constexpr uint32_t BEACON_INTERVAL_JITTER_MS = 1500;
 static uint32_t           gNextBeaconMs             = 0;
@@ -419,11 +420,11 @@ static void handleIncomingLora() {
             return;
         }
         uint32_t now = millis();
-        if (gLastSigVerifyMs != 0 && (now - gLastSigVerifyMs) < SIG_VERIFY_MIN_INTERVAL) {
+        if (gLastBeaconVerifyMs != 0 && (now - gLastBeaconVerifyMs) < SIG_VERIFY_MIN_INTERVAL) {
             Serial.println("[Radio] Beacon ignored (rate limit)");
             return;
         }
-        gLastSigVerifyMs = now;
+        gLastBeaconVerifyMs = now;
 
         DiscoveryBeacon::BeaconPacket pkt{};
         if (!DiscoveryBeacon::verify(buf, len, pkt)) {
@@ -452,8 +453,8 @@ static void handleIncomingLora() {
         return;
     }
 
-    // 2. Pairing Handshake Frames (0xA1..0xA4)
-    if (type >= PairingManager::PAIR_HELLO && type <= PairingManager::PAIR_ABORT) {
+    // 2. Pairing Handshake Frames (0xA1..0xA5)
+    if (PairingManager::isPairPacket(type)) {
         if (type == PairingManager::PAIR_HELLO &&
             gPairing.getState() == PairingManager::State::IDLE) {
             if (!isDiscoveryWindowOpen()) {
@@ -461,11 +462,11 @@ static void handleIncomingLora() {
                 return;
             }
             uint32_t now = millis();
-            if (gLastSigVerifyMs != 0 && (now - gLastSigVerifyMs) < SIG_VERIFY_MIN_INTERVAL) {
+            if (gLastPairVerifyMs != 0 && (now - gLastPairVerifyMs) < SIG_VERIFY_MIN_INTERVAL) {
                 Serial.println("[Radio] PAIR_HELLO ignored (rate limit)");
                 return;
             }
-            gLastSigVerifyMs = now;
+            gLastPairVerifyMs = now;
         }
 
         gPairing.setTimeoutMs(static_cast<uint32_t>(AppSettings::get().sasTimeoutSec) * 1000UL);
@@ -498,6 +499,9 @@ static void handleIncomingLora() {
         if (!ChatterCrypto::deriveMessageKeyForCounter(
                 peer.rxChainKey, peer.rxEpoch, incomingCtr,
                 msgKey, newRxChainKey, &newRxEpoch)) {
+            Serial.printf("[Radio] RX drop: epoch gap (ctr=%lu rxEp=%lu)\n",
+                          static_cast<unsigned long>(incomingCtr),
+                          static_cast<unsigned long>(peer.rxEpoch));
             return;
         }
 

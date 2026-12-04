@@ -14,6 +14,7 @@ public:
     static constexpr size_t   TAG_SIZE       = 16; // 128-bit Poly1305 tag
     static constexpr size_t   MAX_LORA       = 255;
     static constexpr uint32_t RATCHET_EPOCH  = 32; // Advance symmetric chain every 32 packets
+    static constexpr uint32_t MAX_EPOCH_SKIP = 64; // Allow up to 2,048 skipped packets (~500+ lost msgs)
 
     struct __attribute__((packed)) PacketHeader {
         uint64_t senderUid;
@@ -42,7 +43,7 @@ public:
     }
 
     // Derive the active message key for a given monotonic counter from the epoch base key.
-    // Supports fast-forwarding up to 4 epochs in case packets were lost over RF.
+    // Supports fast-forwarding up to MAX_EPOCH_SKIP epochs in case packets were lost over RF.
     static bool deriveMessageKeyForCounter(const uint8_t epochBaseKey[KEY_SIZE],
                                            uint32_t storedEpoch,
                                            uint32_t msgCounter,
@@ -50,7 +51,7 @@ public:
                                            uint8_t* outNewEpochKey = nullptr,
                                            uint32_t* outNewEpoch   = nullptr) {
         const uint32_t targetEpoch = msgCounter / RATCHET_EPOCH;
-        if (targetEpoch < storedEpoch || (targetEpoch - storedEpoch) > 4) {
+        if (targetEpoch < storedEpoch || (targetEpoch - storedEpoch) > MAX_EPOCH_SKIP) {
             return false; // Reject stale epoch or excessive jump DoS
         }
 
