@@ -100,6 +100,9 @@ pio run -e pin_test
 
 # Standalone 868 MHz encrypted Ping-Pong range tester
 pio run -e range_test
+
+# Host unit tests (Linux/macOS/CI via PlatformIO native, or WSL via tools/run_host_tests.sh)
+pio test -e native
 ```
 
 *(Note: The first build of `chatter2` or `chatter2_debug` compiles ESP-IDF components from source and takes 2–3 minutes; incremental builds afterward take ~10–15 seconds.)*
@@ -185,31 +188,41 @@ chattercrypt/
 ├── REFERENCES.md                    # Upstream repos, datasheets & protocol RFCs
 ├── include/
 │   ├── AppEvents.h                  # Inter-core FreeRTOS queue structs & build flags
-│   ├── AppSettings.h                # NVS settings (name, sleep, pair, SAS, lock, beep)
+│   ├── AppSettings.h                # NVS settings declarations (implemented in src/)
 │   ├── BoardPins.h                  # HWRev 0/1 pinout & 74HC165 keypad bit map
 │   ├── PowerCryptoGuards.h          # Boot-seeded CTR-DRBG, CryptoBoost & AudioClock guards
 │   └── lv_conf.h                    # LVGL v8.4 config (72 KB heap, dark theme)
 ├── src/
 │   ├── main.cpp                     # Power/DFS init, DIO1 wakeup, dual-core tasks
-│   ├── Elements/SasDialog.h         # 6-digit SAS confirmation modal on lv_layer_top
+│   ├── AppSettings.cpp              # NVS settings load/save & sanitization
+│   ├── PowerCryptoGuards.cpp        # Boot-seeded CTR-DRBG & PM lock implementations
+│   ├── Elements/SasDialog.{h,cpp}   # 6-digit SAS confirmation modal on lv_layer_top
 │   ├── Hardware/
-│   │   ├── DisplayAndKeypad.h       # LovyanGFX ST7735S, 74HC165, clock-pinned piezo
-│   │   └── T9Keypad.h               # Multi-tap abc/ABC/123 & punctuation handler
+│   │   ├── DisplayAndKeypad.{h,cpp} # LovyanGFX ST7735S, 74HC165, clock-pinned piezo
+│   │   └── T9Keypad.{h,cpp}         # Multi-tap abc/ABC/123 & punctuation handler
 │   ├── Security/
-│   │   ├── ChatterCrypto.h          # ChaCha20-Poly1305 AEAD + 32-pkt epoch ratchet
-│   │   ├── DiscoveryBeacon.h        # Signed 0xA0 beacon + UID/nickname sanitisation
-│   │   ├── PairingManager.h         # Committed Ed25519+X25519 SAS & signed PAIR_ABORT
-│   │   ├── PeerKeyStore.h           # PIN KEK, persistent backoff, sealed NVS peers
-│   │   └── ReliableTransport.h      # 4-chunk Stop-and-Wait ARQ + encrypted ACKs
+│   │   ├── ChatterCrypto.{h,cpp}    # ChaCha20-Poly1305 AEAD + 32-pkt epoch ratchet
+│   │   ├── DiscoveryBeacon.{h,cpp}  # Signed 0xA0 beacon + UID/nickname sanitisation
+│   │   ├── PairingManager.{h,cpp}   # Committed Ed25519+X25519 SAS & signed PAIR_ABORT
+│   │   ├── PeerKeyStore.{h,cpp}     # PIN KEK, persistent backoff, sealed NVS peers
+│   │   └── ReliableTransport.{h,cpp}# 4-chunk Stop-and-Wait ARQ + encrypted ACKs
 │   ├── Storage/
-│   │   └── EncryptedChatStore.h     # Encrypted LittleFS chat logs (/chats/<uid>.bin)
+│   │   └── EncryptedChatStore.{h,cpp}# Encrypted LittleFS chat logs (/chats/<uid>.bin)
 │   ├── Tasks/
-│   │   ├── RadioCryptoTask.h        # Core 0: DIO1 IRQ, CAD LBT, crypto, vault lock
-│   │   └── UiPowerTask.h            # Core 1: LVGL, T9, hold-R lock, auto-lock, debug CLI
+│   │   ├── RadioCryptoTask.{h,cpp}  # Core 0: DIO1 IRQ, CAD LBT, crypto, vault lock
+│   │   └── UiPowerTask.{h,cpp}      # Core 1: LVGL, T9, hold-R lock, auto-lock, debug CLI
 │   └── UI/
-│       └── ChatterAppUI.h           # PIN, Home, Messages, Chat, Settings & overlays
+│       └── ChatterAppUI.{h,cpp}     # PIN, Home, Messages, Chat, Settings & overlays
+├── test/
+│   ├── mocks/                       # Host stubs (Arduino, Preferences, LittleFS, mbedtls)
+│   ├── test_crypto/                 # AEAD, ratcheting, beacons & RFC HMAC/PBKDF2 vectors
+│   ├── test_keystore/               # PIN policy, persistent backoff, NVS key sealing
+│   ├── test_pairing/                # Committed SAS handshake, MITM & key-conflict tests
+│   ├── test_transport/              # 4-chunk ARQ, retries, dedup & slot expiry
+│   └── test_storage_ui/             # LittleFS compaction, AppSettings & T9Keypad tests
 └── tools/
     ├── log_range_walk.py            # Timestamped CSV serial logger for range_test
+    ├── run_host_tests.sh            # Host unit test runner (clang++/g++)
     ├── pin_test/main.cpp            # Standalone hardware pin & peripheral tester
     └── range_test/main.cpp          # Standalone 868 MHz encrypted Ping-Pong tester
 ```
