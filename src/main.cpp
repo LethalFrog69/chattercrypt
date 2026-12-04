@@ -20,8 +20,10 @@ static void initPowerManagement() {
     gpio_wakeup_enable(static_cast<gpio_num_t>(BoardPins::LORA_DIO1), GPIO_INTR_HIGH_LEVEL);
     esp_sleep_enable_gpio_wakeup();
 
+#if CHATTER_DEBUG_CLI
     // Keep UART0 glitch-free for 8 s on boot (auto-releases for portable battery sleep)
     PowerCryptoGuards::holdCliNoSleep(8000);
+#endif
 
     esp_pm_config_esp32_t pm_cfg = {
         .max_freq_mhz       = 240,
@@ -35,6 +37,7 @@ void setup() {
     PowerCryptoGuards::initEarlyBoot();
     initPowerManagement();
 
+#if CHATTER_DEBUG_CLI
     Serial.begin(115200, SERIAL_8N1, 3, 1);
     {
         uart_config_t ucfg{};
@@ -50,12 +53,15 @@ void setup() {
     Serial.setRxFIFOFull(1);
     uart_set_wakeup_threshold(UART_NUM_0, 3);
     esp_sleep_enable_uart_wakeup(UART_NUM_0);
+#endif
 
     DisplayAndKeypad::init();
+#if CHATTER_DEBUG_CLI
     Serial.printf("\n[Chatter2] Boot UID:%04X HWRev:%u\n",
                   static_cast<unsigned int>((ESP.getEfuseMac() >> 32) & 0xFFFF),
                   DisplayAndKeypad::hwRev);
     Serial.flush();
+#endif
     AppSettings::load(ESP.getEfuseMac());
     ChatterAppUI::init(ESP.getEfuseMac());
 

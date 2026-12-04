@@ -29,15 +29,17 @@
 - **Authenticated Transport & Replay Defence (`ChatterCrypto`, `ReliableTransport`):**
   - Directional session keys (`Chatter2-L2H` / `Chatter2-H2L`) prevent reflection attacks.
   - Every frame uses ChaCha20-Poly1305 with the packed `PacketHeader` as AAD; failed tag checks zero the plaintext buffer.
-  - Monotonic 32-bit `msgCounter` values are persisted in NVS using a 32-packet forward stride (`txPersistedLimit`) to prevent nonce/counter reuse across power loss.
+  - Monotonic 32-bit `txCounter` values use a 32-packet forward stride (`txPersistedLimit`), while `rxCounter` is persisted immediately on every accepted packet so power loss cannot reopen a replay window.
   - Symmetric chain keys ratchet every 32 packets (`MAX_EPOCH_SKIP = 64` epochs / `2,048` packets).
 - **Input & Identity Hardening (`DiscoveryBeacon`, `RadioCryptoTask`):**
   - Discovery and pairing are gated behind a user-triggered time window (`60/120/180 s`) with separate beacon and pairing Ed25519 verification rate limiters.
   - Incoming `senderUid` / `targetUid` values must be non-zero 48-bit values (`(uid >> 48) == 0`), preventing NVS key and LittleFS filename truncation collisions.
   - Beacon nicknames are verified first over raw wire bytes, then safely NUL-terminated and ASCII-sanitised; beacons for already-paired peers must match the pinned Ed25519 public key before updating the stored contact name.
 - **Auto-Lock, Quick Lock & Release Hygiene:**
+  - The LoRa transceiver remains in low-power `standby()` (with `DIO1` interrupts cleared) while locked, preventing locked-device RF wake battery drain.
   - Configurable inactivity auto-lock (`5m` default) and **Hold `R` (1.5 s)** quick lock zeroise `_ramKek`, identity keys, peer cache, pairing state, transport buffers, LittleFS storage key, and LVGL PIN/composer buffers via `mbedtls_platform_zeroize()`.
-  - Release builds (`chatter2`, `CHATTER_DEBUG_CLI=0`) compile out the Serial CLI and all plaintext/SAS/RF logs.
+  - Release builds (`chatter2`, `CHATTER_DEBUG_CLI=0`) compile out the Serial CLI, boot banners, and all plaintext/SAS/RF logs (silent UART0).
+  - Encrypted LittleFS chat logs (`/chats/<uid>.bin`) automatically compact once a peer file exceeds `24 KB`, retaining the latest `40` encrypted records.
 
 ---
 

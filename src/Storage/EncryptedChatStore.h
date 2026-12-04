@@ -20,6 +20,8 @@ struct ChatRecord {
 class EncryptedChatStore {
 public:
     static constexpr size_t MAX_RECORD_PLAIN = MAX_APP_MSG_LEN + 1; // 797 B
+    static constexpr size_t MAX_FILE_BYTES   = 24 * 1024;           // Compact peer log once >24 KB
+    static constexpr size_t KEEP_RECORDS_MAX = 40;                  // Retain latest 40 records on compaction
 
     static bool beginWithKey(const uint8_t derivedStorageKey[32]) {
         if (!_mutex) _mutex = xSemaphoreCreateMutex();
@@ -86,6 +88,7 @@ public:
         mbedtls_platform_zeroize(_plainBuf, sizeof(_plainBuf));
 
         bool ok = false;
+        size_t finalSize = 0;
         File f = LittleFS.open(path, FILE_APPEND);
         if (f) {
             size_t w = 0;
@@ -93,8 +96,13 @@ public:
             w += f.write(reinterpret_cast<const uint8_t*>(&plainLen), sizeof(plainLen));
             w += f.write(_cipherBuf, plainLen);
             w += f.write(tag, sizeof(tag));
+            finalSize = f.size();
             f.close();
             ok = (w == sizeof(nonce) + sizeof(plainLen) + plainLen + sizeof(tag));
+        }
+
+        if (ok && finalSize > MAX_FILE_BYTES) {
+            compactLocked(path);
         }
 
         xSemaphoreGive(_mutex);
@@ -168,5 +176,78 @@ private:
     static void formatPath(uint64_t uid, char out[32]) {
         snprintf(out, 32, "/chats/%012llx.bin",
                  (unsigned long long)(uid & 0xFFFFFFFFFFFFULL));
+    }
+
+    static void compactLocked(const char* path) {
+        struct RecordSpan {
+            size_t   offset;
+            uint16_t cipherLen;
+        };
+
+        File src = LittleFS.open(path, FILE_READ);
+        if (!src) return;
+
+        std::vector<RecordSpan> spans;
+        const size_t totalSize = src.size();
+        while (src.position() + 14 <= totalSize) {
+            const size_t recOffset = src.position();
+            uint8_t  nonce[12];
+            uint16_t cipherLen = 0;
+            if (src.read(nonce, 12) != 12) break;
+            if (src.read(reinterpret_cast<uint8_t*>(&cipherLen), 2) != 2) break;
+            if (cipherLen < 2 || cipherLen > MAX_RECORD_PLAIN) break;
+            if (recOffset + 14 + cipherLen + 16 > totalSize) break;
+            if (!src.seek(recOffset + 14 + cipherLen + 16)) break;
+            spans.push_back({recOffset, cipherLen});
+        }
+
+        if (spans.size() <= KEEP_RECORDS_MAX) {
+            src.close();
+            return;
+        }
+
+        static constexpr const char* kTmpPath = "/chats/compact.tmp";
+        LittleFS.remove(kTmpPath);
+        File dst = LittleFS.open(kTmpPath, FILE_WRITE);
+        if (!dst) {
+            src.close();
+            return;
+        }
+
+        bool copyOk = true;
+        const size_t startIdx = spans.size() - KEEP_RECORDS_MAX;
+        for (size_t i = startIdx; i < spans.size(); i++) {
+            const RecordSpan& sp = spans[i];
+            uint8_t  nonce[12];
+            uint16_t lenField = sp.cipherLen;
+            uint8_t  tag[16];
+            if (!src.seek(sp.offset) ||
+                src.read(nonce, 12) != 12 ||
+                src.read(reinterpret_cast<uint8_t*>(&lenField), 2) != 2 ||
+                src.read(_cipherBuf, sp.cipherLen) != sp.cipherLen ||
+                src.read(tag, 16) != 16) {
+                copyOk = false;
+                break;
+            }
+            size_t w = 0;
+            w += dst.write(nonce, 12);
+            w += dst.write(reinterpret_cast<const uint8_t*>(&lenField), 2);
+            w += dst.write(_cipherBuf, sp.cipherLen);
+            w += dst.write(tag, 16);
+            if (w != 14 + sp.cipherLen + 16) {
+                copyOk = false;
+                break;
+            }
+        }
+
+        src.close();
+        dst.close();
+
+        if (copyOk) {
+            LittleFS.remove(path);
+            LittleFS.rename(kTmpPath, path);
+        } else {
+            LittleFS.remove(kTmpPath);
+        }
     }
 };

@@ -373,25 +373,16 @@ static void handleIncomingLora() {
             return;
         }
 
-        bool nvsDirty = false;
         if (newRxEpoch > peer.rxEpoch) {
             memcpy(peer.rxChainKey, newRxChainKey, ChatterCrypto::KEY_SIZE);
             peer.rxEpoch = newRxEpoch;
-            nvsDirty = true;
         }
         mbedtls_platform_zeroize(newRxChainKey, sizeof(newRxChainKey));
 
-        // Persist rxCounter every COUNTER_STRIDE packets or on epoch advance
-        if ((hdr.msgCounter - peer.rxCounter) >= COUNTER_STRIDE ||
-            (hdr.msgCounter % COUNTER_STRIDE) == 0) {
-            nvsDirty = true;
-        }
+        // Persist rxCounter on every accepted packet to eliminate reboot replay windows
         peer.rxCounter = hdr.msgCounter;
         gPeerCache[senderUid] = peer;
-
-        if (nvsDirty) {
-            gKeyStore.savePeer(senderUid, peer);
-        }
+        gKeyStore.savePeer(senderUid, peer);
 
         gTransport.onDecryptedPayload(senderUid, plainBuf, plainLen);
         mbedtls_platform_zeroize(plainBuf, sizeof(plainBuf));
@@ -442,17 +433,26 @@ static void initLoraRadio() {
     }
 
     if (gRadio) {
+#if CHATTER_DEBUG_CLI
         Serial.printf("[Radio] Init OK (%s %s, %.1f MHz)\n",
                       driverName, clkName, LORA_FREQ_MHZ);
         Serial.flush();
+#else
+        (void)driverName;
+        (void)clkName;
+#endif
         gRadio->setCurrentLimit(140.0f);
         gRadio->forceLDRO(true);
         gRadio->setRxBoostedGainMode(true);
-        gRadio->setDio1Action(onLoraDio1);
-        gRadio->startReceive();
+        gRadio->clearDio1Action();
+        gRadio->standby();
     } else {
+#if CHATTER_DEBUG_CLI
         Serial.printf("[Radio] Init FAIL (state=%d)\n", state);
         Serial.flush();
+#else
+        (void)state;
+#endif
     }
 }
 
@@ -487,7 +487,7 @@ static void radioCryptoTask(void* /*param*/) {
     static RadioCmd cmd{};
 
     for (;;) {
-        if (gRadio && digitalRead(BoardPins::LORA_DIO1) == HIGH) {
+        if (gRadio && gKeyStore.isUnlocked() && digitalRead(BoardPins::LORA_DIO1) == HIGH) {
             handleIncomingLora();
         }
 
@@ -595,6 +595,11 @@ static void radioCryptoTask(void* /*param*/) {
                             pEvt.success = true; // Already paired & verified
                             xQueueSend(gUiQueue, &pEvt, pdMS_TO_TICKS(50));
                         }
+
+                        if (gRadio) {
+                            gRadio->setDio1Action(onLoraDio1);
+                            gRadio->startReceive();
+                        }
                     }
 
                     UiEvent evt{};
@@ -606,6 +611,10 @@ static void radioCryptoTask(void* /*param*/) {
                 }
 
                 case RadioCmdType::LOCK_VAULT: {
+                    if (gRadio) {
+                        gRadio->clearDio1Action();
+                        gRadio->standby();
+                    }
                     for (auto& kv : gPeerCache) {
                         mbedtls_platform_zeroize(&kv.second, sizeof(PeerRecord));
                     }
