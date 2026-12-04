@@ -1,0 +1,44 @@
+name: Build All Environments
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+
+jobs:
+  platformio-build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Cache PlatformIO
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.platformio/.cache
+            ~/.platformio/packages
+            ~/.platformio/platforms
+          key: ${{ runner.os }}-pio-${{ hashFiles('platformio.ini', 'sdkconfig.defaults') }}
+
+      - name: Install PlatformIO
+        run: pip install --upgrade platformio
+
+      - name: Build Release (chatter2)
+        run: pio run -e chatter2
+
+      - name: Build Debug CLI (chatter2_debug)
+        run: pio run -e chatter2_debug
+
+      - name: Build Range Test (range_test)
+        run: pio run -e range_test
+
+      - name: Build Pin Test (pin_test)
+        run: pio run -e pin_test
