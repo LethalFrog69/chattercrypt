@@ -611,6 +611,21 @@ void radioCryptoTask(void* /*param*/) {
                     break;
                 }
 
+                case RadioCmdType::CHANGE_PIN: {
+                    uint32_t retryWaitSec = 0;
+                    bool ok = gKeyStore.isUnlocked() &&
+                              gKeyStore.changePin(cmd.pin, cmd.newPin, &retryWaitSec);
+                    mbedtls_platform_zeroize(cmd.pin, sizeof(cmd.pin));
+                    mbedtls_platform_zeroize(cmd.newPin, sizeof(cmd.newPin));
+
+                    UiEvent evt{};
+                    evt.type         = UiEventType::PIN_CHANGE_RESULT;
+                    evt.retryWaitSec = retryWaitSec;
+                    evt.success      = ok;
+                    xQueueSend(gUiQueue, &evt, pdMS_TO_TICKS(50));
+                    break;
+                }
+
                 case RadioCmdType::LOCK_VAULT: {
                     if (gRadio) {
                         gRadio->clearDio1Action();

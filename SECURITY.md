@@ -17,10 +17,11 @@
 ## 2. Implemented Protections
 
 - **Boot-Seeded Entropy (`PowerCryptoGuards`):** Early at boot (before ADC1 battery polling or display/radio init), `bootloader_random_enable()` seeds an `mbedtls_ctr_drbg` instance with 64 bytes of SAR ADC noise under `_rngMutex`, then permanently disables `bootloader_random`.
-- **PIN-Wrapped Identity & Persistent Back-off (`PeerKeyStore`):**
-  - A 6+ digit PIN + 16-byte NVS salt derives a RAM-only 256-bit KEK via `PBKDF2-HMAC-SHA256` (`20,000` iterations).
-  - Wrong PIN attempts increment `pin_fails` in NVS (`chatter_id`), enforcing exponential lockout (`5s`, `15s`, `30s`, `60s`, `120s`, `300s`) that persists across reboots.
-  - Per-peer session records are sealed with ChaCha20-Poly1305 under the RAM KEK using the peer's 64-bit UID as AAD.
+- **PIN-Wrapped Master DEK & Persistent Back-off (`PeerKeyStore`):**
+  - A 6–15 digit PIN + 16-byte random salt derives a short-lived 256-bit KEK via `PBKDF2-HMAC-SHA256` (`20,000` iterations).
+  - The KEK unwraps a random 256-bit Master DEK (`dek_wrap` in NVS `chatter_id`) and is immediately zeroized; the Master DEK seals the Ed25519 identity key (`priv_enc`) and all per-peer `SealedPeerBlob` records (`chatter_peers`) with ChaCha20-Poly1305.
+  - **Change PIN:** Verifying the current PIN atomically overwrites the single 76-byte `dek_wrap` NVS entry without touching peer records or chat logs (legacy `v1.0.0` devices auto-migrate to `dek_wrap` on first unlock).
+  - Wrong PIN attempts (on unlock or PIN change) increment `pin_fails` in NVS (`chatter_id`), enforcing exponential lockout (`5s`, `15s`, `30s`, `60s`, `120s`, `300s`) that persists across reboots.
 - **Committed SAS Pairing (`PairingManager`):**
   - 4-message handshake (`PAIR_HELLO` → `PAIR_ACK` → `PAIR_REVEAL` → `PAIR_CONFIRM`): the initiator commits to `SHA256("Chatter2-Commit" || initiatorUid || responderUid || initiatorIdPub || eA_pub || nonceA)` in `PAIR_HELLO` before seeing the responder's ephemeral key, preventing active MITM SAS grinding.
   - Both sides compute `Chatter2-SAS-v2` over sorted UIDs, both Ed25519 identity keys, both nonces, and the X25519 shared secret (rejecting low-order all-zero secrets).

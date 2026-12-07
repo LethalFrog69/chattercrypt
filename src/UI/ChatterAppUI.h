@@ -27,6 +27,8 @@ public:
 
     static void onPinResult(bool unlocked, uint32_t retryWaitSec = 0);
 
+    static void onPinChangeResult(bool success, uint32_t retryWaitSec = 0);
+
     static void onVaultLocked();
 
     static void onDiscoveryState(bool active);
@@ -73,12 +75,25 @@ private:
         lv_obj_t* dot;
     };
 
+    enum class PinFlow : uint8_t {
+        UNLOCK,
+        CHANGE_CURRENT,
+        CHANGE_NEW,
+        CHANGE_CONFIRM
+    };
+
+    static PinFlow     _pinFlow;
+    static char        _pinCurBuf[16];
+    static char        _pinNewBuf[16];
     static uint64_t    _myUid;
     static uint64_t    _activePeerUid;
     static lv_obj_t*   _scrPin;
     static lv_group_t* _grpPin;
     static lv_obj_t*   _taPin;
+    static lv_obj_t*   _lblPinTitle;
     static lv_obj_t*   _lblPinStatus;
+    static lv_obj_t*   _lblPinBtn;
+    static lv_obj_t*   _lblPinHint;
     static lv_obj_t*   _pinDots[6];
     static lv_obj_t*   _lblPinOverflow;
 
@@ -162,6 +177,16 @@ private:
     static void updatePinDots();
 
     static void clearPinField();
+
+    static void clearPinFlowBuffers();
+
+    static void applyPinFlowChrome();
+
+    static void startChangePinFlow();
+
+    static void cancelChangePinFlow();
+
+    static void handlePinEscKey(lv_event_t* e);
 
     static void submitPin();
 

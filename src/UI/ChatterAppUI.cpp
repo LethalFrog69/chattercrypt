@@ -21,12 +21,18 @@ const lv_color_t ChatterAppUI::COL_AMBER = lv_color_hex(0xFBBF24);
 const lv_color_t ChatterAppUI::COL_CORAL = lv_color_hex(0xF87171);
 const lv_color_t ChatterAppUI::COL_TEXT = lv_color_hex(0xF1F5F9);
 const lv_color_t ChatterAppUI::COL_MUTED = lv_color_hex(0x94A3B8);
+ChatterAppUI::PinFlow ChatterAppUI::_pinFlow = ChatterAppUI::PinFlow::UNLOCK;
+char        ChatterAppUI::_pinCurBuf[16]{};
+char        ChatterAppUI::_pinNewBuf[16]{};
 uint64_t    ChatterAppUI::_myUid = 0;
 uint64_t    ChatterAppUI::_activePeerUid = 0;
 lv_obj_t*   ChatterAppUI::_scrPin = nullptr;
 lv_group_t* ChatterAppUI::_grpPin = nullptr;
 lv_obj_t*   ChatterAppUI::_taPin = nullptr;
+lv_obj_t*   ChatterAppUI::_lblPinTitle = nullptr;
 lv_obj_t*   ChatterAppUI::_lblPinStatus = nullptr;
+lv_obj_t*   ChatterAppUI::_lblPinBtn = nullptr;
+lv_obj_t*   ChatterAppUI::_lblPinHint = nullptr;
 lv_obj_t* ChatterAppUI::_pinDots[6]{};
 lv_obj_t*   ChatterAppUI::_lblPinOverflow = nullptr;
 lv_obj_t*   ChatterAppUI::_scrHome = nullptr;
@@ -140,9 +146,39 @@ void ChatterAppUI::onPinResult(bool unlocked, uint32_t retryWaitSec) {
     }
 }
 
+void ChatterAppUI::onPinChangeResult(bool success, uint32_t retryWaitSec) {
+    clearPinField();
+    clearPinFlowBuffers();
+    if (success) {
+        _pinFlow = PinFlow::UNLOCK;
+        applyPinFlowChrome();
+        showSettings();
+        setSettingsToast("PIN updated", COL_EMERALD);
+        if (AppSettings::get().msgBeep) {
+            DisplayAndKeypad::playConfirmChirp();
+        }
+    } else {
+        _pinFlow = PinFlow::CHANGE_CURRENT;
+        applyPinFlowChrome();
+        if (_lblPinStatus) {
+            lv_obj_set_style_text_color(_lblPinStatus, COL_CORAL, 0);
+            if (retryWaitSec > 0) {
+                lv_label_set_text_fmt(_lblPinStatus, "Locked: wait %lus",
+                                      static_cast<unsigned long>(retryWaitSec));
+            } else {
+                lv_label_set_text(_lblPinStatus, "Wrong current PIN");
+            }
+        }
+        if (_taPin) lv_group_focus_obj(_taPin);
+    }
+}
+
 void ChatterAppUI::onVaultLocked() {
     setLockHoldProgress(-1);
     SasDialog::close();
+    clearPinFlowBuffers();
+    _pinFlow = PinFlow::UNLOCK;
+    applyPinFlowChrome();
     _activePeerUid   = 0;
     _discoveryActive = false;
     _hasGlobalLink   = false;
@@ -488,6 +524,63 @@ void ChatterAppUI::clearPinField() {
     updatePinDots();
 }
 
+void ChatterAppUI::clearPinFlowBuffers() {
+    mbedtls_platform_zeroize(_pinCurBuf, sizeof(_pinCurBuf));
+    mbedtls_platform_zeroize(_pinNewBuf, sizeof(_pinNewBuf));
+}
+
+void ChatterAppUI::applyPinFlowChrome() {
+    if (_lblPinTitle) {
+        lv_label_set_text(_lblPinTitle, (_pinFlow == PinFlow::UNLOCK) ? "CHATTER" : "CHANGE PIN");
+    }
+    if (_lblPinStatus) {
+        lv_obj_set_style_text_color(_lblPinStatus, COL_AMBER, 0);
+        switch (_pinFlow) {
+            case PinFlow::UNLOCK:         lv_label_set_text(_lblPinStatus, "Enter 6+ digit PIN"); break;
+            case PinFlow::CHANGE_CURRENT: lv_label_set_text(_lblPinStatus, "Enter current PIN");  break;
+            case PinFlow::CHANGE_NEW:     lv_label_set_text(_lblPinStatus, "Enter new PIN (6+)"); break;
+            case PinFlow::CHANGE_CONFIRM: lv_label_set_text(_lblPinStatus, "Confirm new PIN");    break;
+        }
+    }
+    if (_lblPinBtn) {
+        switch (_pinFlow) {
+            case PinFlow::UNLOCK:         lv_label_set_text(_lblPinBtn, "UNLOCK VAULT"); break;
+            case PinFlow::CHANGE_CURRENT:
+            case PinFlow::CHANGE_NEW:     lv_label_set_text(_lblPinBtn, "NEXT");         break;
+            case PinFlow::CHANGE_CONFIRM: lv_label_set_text(_lblPinBtn, "SAVE PIN");     break;
+        }
+    }
+    if (_lblPinHint) {
+        lv_label_set_text(_lblPinHint,
+                          (_pinFlow == PinFlow::UNLOCK)
+                              ? "0-9 PIN | L Del | OK Go"
+                              : "0-9 | L Del | Back Cancel");
+    }
+}
+
+void ChatterAppUI::startChangePinFlow() {
+    clearPinFlowBuffers();
+    clearPinField();
+    _pinFlow = PinFlow::CHANGE_CURRENT;
+    applyPinFlowChrome();
+    showPinScreen();
+}
+
+void ChatterAppUI::cancelChangePinFlow() {
+    clearPinFlowBuffers();
+    clearPinField();
+    _pinFlow = PinFlow::UNLOCK;
+    applyPinFlowChrome();
+    showSettings();
+    setSettingsToast("PIN change cancelled", COL_MUTED);
+}
+
+void ChatterAppUI::handlePinEscKey(lv_event_t* e) {
+    if (lv_event_get_key(e) == LV_KEY_ESC && _pinFlow != PinFlow::UNLOCK) {
+        cancelChangePinFlow();
+    }
+}
+
 void ChatterAppUI::submitPin() {
     const char* p = lv_textarea_get_text(_taPin);
     if (!p || strlen(p) < 6) {
@@ -495,13 +588,60 @@ void ChatterAppUI::submitPin() {
         lv_label_set_text(_lblPinStatus, "Min 6 digits!");
         return;
     }
+
+    if (_pinFlow == PinFlow::UNLOCK) {
+        lv_obj_set_style_text_color(_lblPinStatus, COL_CYAN, 0);
+        lv_label_set_text(_lblPinStatus, "Deriving KEK...");
+        RadioCmd cmd{};
+        cmd.type = RadioCmdType::UNLOCK_WITH_PIN;
+        strncpy(cmd.pin, p, sizeof(cmd.pin) - 1);
+        xQueueSend(gRadioQueue, &cmd, pdMS_TO_TICKS(50));
+        mbedtls_platform_zeroize(cmd.pin, sizeof(cmd.pin));
+        clearPinField();
+        return;
+    }
+
+    if (_pinFlow == PinFlow::CHANGE_CURRENT) {
+        memset(_pinCurBuf, 0, sizeof(_pinCurBuf));
+        strncpy(_pinCurBuf, p, sizeof(_pinCurBuf) - 1);
+        clearPinField();
+        _pinFlow = PinFlow::CHANGE_NEW;
+        applyPinFlowChrome();
+        if (_taPin) lv_group_focus_obj(_taPin);
+        return;
+    }
+
+    if (_pinFlow == PinFlow::CHANGE_NEW) {
+        memset(_pinNewBuf, 0, sizeof(_pinNewBuf));
+        strncpy(_pinNewBuf, p, sizeof(_pinNewBuf) - 1);
+        clearPinField();
+        _pinFlow = PinFlow::CHANGE_CONFIRM;
+        applyPinFlowChrome();
+        if (_taPin) lv_group_focus_obj(_taPin);
+        return;
+    }
+
+    if (strcmp(p, _pinNewBuf) != 0) {
+        clearPinField();
+        mbedtls_platform_zeroize(_pinNewBuf, sizeof(_pinNewBuf));
+        _pinFlow = PinFlow::CHANGE_NEW;
+        applyPinFlowChrome();
+        lv_obj_set_style_text_color(_lblPinStatus, COL_CORAL, 0);
+        lv_label_set_text(_lblPinStatus, "PINs did not match!");
+        if (_taPin) lv_group_focus_obj(_taPin);
+        return;
+    }
+
     lv_obj_set_style_text_color(_lblPinStatus, COL_CYAN, 0);
-    lv_label_set_text(_lblPinStatus, "Deriving KEK...");
+    lv_label_set_text(_lblPinStatus, "Updating PIN...");
     RadioCmd cmd{};
-    cmd.type = RadioCmdType::UNLOCK_WITH_PIN;
-    strncpy(cmd.pin, p, sizeof(cmd.pin) - 1);
+    cmd.type = RadioCmdType::CHANGE_PIN;
+    strncpy(cmd.pin,    _pinCurBuf, sizeof(cmd.pin) - 1);
+    strncpy(cmd.newPin, _pinNewBuf, sizeof(cmd.newPin) - 1);
     xQueueSend(gRadioQueue, &cmd, pdMS_TO_TICKS(50));
     mbedtls_platform_zeroize(cmd.pin, sizeof(cmd.pin));
+    mbedtls_platform_zeroize(cmd.newPin, sizeof(cmd.newPin));
+    clearPinFlowBuffers();
     clearPinField();
 }
 
@@ -564,11 +704,11 @@ void ChatterAppUI::buildPinScreen() {
     lv_obj_set_style_bg_color(lockBody, COL_EMERALD, 0);
     lv_obj_set_style_radius(lockBody, 2, 0);
 
-    lv_obj_t* title = lv_label_create(bar);
-    lv_label_set_text(title, "CHATTER");
-    lv_obj_set_style_text_font(title, &lv_font_montserrat_12, 0);
-    lv_obj_set_style_text_color(title, COL_TEXT, 0);
-    lv_obj_set_pos(title, 21, 5);
+    _lblPinTitle = lv_label_create(bar);
+    lv_label_set_text(_lblPinTitle, "CHATTER");
+    lv_obj_set_style_text_font(_lblPinTitle, &lv_font_montserrat_12, 0);
+    lv_obj_set_style_text_color(_lblPinTitle, COL_TEXT, 0);
+    lv_obj_set_pos(_lblPinTitle, 21, 5);
 
     lv_obj_t* idPill = makeBox(bar);
     lv_obj_set_size(idPill, 42, 16);
@@ -653,6 +793,7 @@ void ChatterAppUI::buildPinScreen() {
                         LV_EVENT_VALUE_CHANGED, nullptr);
     lv_obj_add_event_cb(_taPin, [](lv_event_t*) { submitPin(); },
                         LV_EVENT_READY, nullptr);
+    lv_obj_add_event_cb(_taPin, handlePinEscKey, LV_EVENT_KEY, nullptr);
 
     // Unlock button
     lv_obj_t* btnUnlock = lv_btn_create(_scrPin);
@@ -672,12 +813,13 @@ void ChatterAppUI::buildPinScreen() {
     lv_obj_set_style_border_width(btnUnlock, 1, LV_STATE_FOCUS_KEY);
     lv_obj_add_event_cb(btnUnlock, [](lv_event_t*) { submitPin(); },
                         LV_EVENT_CLICKED, nullptr);
+    lv_obj_add_event_cb(btnUnlock, handlePinEscKey, LV_EVENT_KEY, nullptr);
 
-    lv_obj_t* lblBtn = lv_label_create(btnUnlock);
-    lv_label_set_text(lblBtn, "UNLOCK VAULT");
-    lv_obj_set_style_text_font(lblBtn, &lv_font_montserrat_10, 0);
-    lv_obj_set_style_text_color(lblBtn, COL_TEXT, 0);
-    lv_obj_center(lblBtn);
+    _lblPinBtn = lv_label_create(btnUnlock);
+    lv_label_set_text(_lblPinBtn, "UNLOCK VAULT");
+    lv_obj_set_style_text_font(_lblPinBtn, &lv_font_montserrat_10, 0);
+    lv_obj_set_style_text_color(_lblPinBtn, COL_TEXT, 0);
+    lv_obj_center(_lblPinBtn);
 
     // Footer key hints
     lv_obj_t* foot = makeBox(_scrPin);
@@ -688,11 +830,11 @@ void ChatterAppUI::buildPinScreen() {
     lv_obj_set_style_border_width(foot, 1, 0);
     lv_obj_set_style_border_side(foot, LV_BORDER_SIDE_TOP, 0);
 
-    lv_obj_t* lblHint = lv_label_create(foot);
-    lv_label_set_text(lblHint, "0-9 PIN | L Del | OK Go");
-    lv_obj_set_style_text_font(lblHint, &lv_font_montserrat_10, 0);
-    lv_obj_set_style_text_color(lblHint, COL_MUTED, 0);
-    lv_obj_center(lblHint);
+    _lblPinHint = lv_label_create(foot);
+    lv_label_set_text(_lblPinHint, "0-9 PIN | L Del | OK Go");
+    lv_obj_set_style_text_font(_lblPinHint, &lv_font_montserrat_10, 0);
+    lv_obj_set_style_text_color(_lblPinHint, COL_MUTED, 0);
+    lv_obj_center(_lblPinHint);
 
     lv_group_add_obj(_grpPin, _taPin);
     lv_group_add_obj(_grpPin, btnUnlock);
@@ -1782,6 +1924,16 @@ void ChatterAppUI::buildSettingsScreen() {
         setSettingsToast("Auto-lock updated", COL_CYAN);
     }, LV_EVENT_CLICKED, nullptr);
 
+    lv_obj_t* lblChangePinVal = nullptr;
+    lv_obj_t* btnChangePin = makeSettingToggleRow(_settingsList, "Change PIN", &lblChangePinVal);
+    if (lblChangePinVal) {
+        lv_label_set_text(lblChangePinVal, LV_SYMBOL_RIGHT);
+        lv_obj_set_style_text_color(lblChangePinVal, COL_CYAN, 0);
+    }
+    lv_obj_add_event_cb(btnChangePin, [](lv_event_t*) {
+        startChangePinFlow();
+    }, LV_EVENT_CLICKED, nullptr);
+
     lv_obj_t* lblLockNowVal = nullptr;
     lv_obj_t* btnLockNow = makeSettingToggleRow(_settingsList, "Lock Now", &lblLockNowVal);
     if (lblLockNowVal) {
@@ -1817,6 +1969,7 @@ void ChatterAppUI::buildSettingsScreen() {
     lv_group_add_obj(_grpSettings, btnSas);
     lv_group_add_obj(_grpSettings, btnBeep);
     lv_group_add_obj(_grpSettings, btnAutoLock);
+    lv_group_add_obj(_grpSettings, btnChangePin);
     lv_group_add_obj(_grpSettings, btnLockNow);
     lv_group_add_obj(_grpSettings, btnBack);
 

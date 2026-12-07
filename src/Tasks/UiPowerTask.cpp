@@ -100,7 +100,7 @@ static void handleSerialLine(const char* rawLine, bool vaultUnlocked) {
     if (line.length() == 0) return;
 
     if (line.equalsIgnoreCase("help")) {
-        Serial.println("[CLI] Commands: help | pin <digits> | lock | beacon | peers | pair [4hex] | sas yes|no | send <text> | settings | name <text> | beep on|off");
+        Serial.println("[CLI] Commands: help | pin <digits> | changepin <old> <new> | lock | beacon | peers | pair [4hex] | sas yes|no | send <text> | settings | name <text> | beep on|off");
         return;
     }
 
@@ -130,6 +130,34 @@ static void handleSerialLine(const char* rawLine, bool vaultUnlocked) {
         cmd.type = RadioCmdType::LOCK_VAULT;
         xQueueSend(gRadioQueue, &cmd, pdMS_TO_TICKS(50));
         Serial.println("[CLI] Vault lock requested");
+        return;
+    }
+
+    if (line.startsWith("changepin ")) {
+        String rest = line.substring(10);
+        rest.trim();
+        int sp = rest.indexOf(' ');
+        if (sp <= 0) {
+            Serial.println("[CLI] ERR: Usage: changepin <old> <new>");
+            return;
+        }
+        String oldP = rest.substring(0, sp);
+        String newP = rest.substring(sp + 1);
+        oldP.trim();
+        newP.trim();
+        if (oldP.length() < 6 || oldP.length() >= sizeof(RadioCmd::pin) ||
+            newP.length() < 6 || newP.length() >= sizeof(RadioCmd::newPin)) {
+            Serial.println("[CLI] ERR: PINs must be 6-15 digits");
+            return;
+        }
+        RadioCmd cmd{};
+        cmd.type = RadioCmdType::CHANGE_PIN;
+        strncpy(cmd.pin,    oldP.c_str(), sizeof(cmd.pin) - 1);
+        strncpy(cmd.newPin, newP.c_str(), sizeof(cmd.newPin) - 1);
+        xQueueSend(gRadioQueue, &cmd, pdMS_TO_TICKS(50));
+        mbedtls_platform_zeroize(cmd.pin, sizeof(cmd.pin));
+        mbedtls_platform_zeroize(cmd.newPin, sizeof(cmd.newPin));
+        Serial.println("[CLI] PIN change requested");
         return;
     }
 
@@ -358,6 +386,20 @@ void uiPowerTask(void* /*param*/) {
                     }
 #endif
                     ChatterAppUI::onPinResult(evt.success, evt.retryWaitSec);
+                    break;
+
+                case UiEventType::PIN_CHANGE_RESULT:
+#if CHATTER_DEBUG_CLI
+                    if (evt.success) {
+                        Serial.println("[CLI] PIN CHANGED");
+                    } else if (evt.retryWaitSec > 0) {
+                        Serial.printf("[CLI] PIN CHANGE FAILED (wait %lus)\n",
+                                      static_cast<unsigned long>(evt.retryWaitSec));
+                    } else {
+                        Serial.println("[CLI] PIN CHANGE FAILED");
+                    }
+#endif
+                    ChatterAppUI::onPinChangeResult(evt.success, evt.retryWaitSec);
                     break;
 
                 case UiEventType::VAULT_LOCKED:

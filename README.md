@@ -60,7 +60,7 @@ See [SECURITY.md](SECURITY.md) for the full threat model, limitations, and optio
 | Layer | Primitive / Mechanism | Details |
 | :--- | :--- | :--- |
 | **Entropy (DRBG)** | Boot-seeded `mbedtls_ctr_drbg` | 64-byte SAR ADC seed once at boot (`bootloader_random` disabled afterward) |
-| **At-Rest Key Wrap** | `PBKDF2-HMAC-SHA256` + `ChaCha20-Poly1305` | 20,000 iterations, persistent NVS `pin_fails` exponential back-off |
+| **At-Rest Key Wrap** | `PBKDF2-HMAC-SHA256` + `ChaCha20-Poly1305` DEK | 20,000 iterations, atomic `dek_wrap` PIN change, persistent NVS `pin_fails` back-off |
 | **Device Identity** | **Ed25519** (`rweather/Crypto`) | Generated on first boot, sealed in NVS under PIN-derived RAM KEK |
 | **Key Agreement** | Committed **Ed25519 + X25519** + 6-digit SAS | `0xA1` `HELLO` (commit) → `0xA2` `ACK` → `0xA5` `REVEAL` → `0xA3` `CONFIRM` |
 | **Packet AEAD** | **ChaCha20-Poly1305** (`0xB1`) | Full `PacketHeader` as AAD, 32-bit monotonic `msgCounter`, 32-pkt epoch ratchet |
@@ -154,7 +154,8 @@ pio run -e chatter2 -t upload --upload-port COM17
    - Select the discovered peer on one unit to start the committed handshake, verify the identical **6-digit SAS** on both screens, and press **Match**.
 3. **Typing (T9 Multi-Tap):**
    - Keys `0`–`9` cycle letters/punctuation; `L` is Backspace; **`R` short-press** cycles **`abc` → `ABC` → `123`** (shown in the top-right pill in Chat and Settings).
-4. **Locking the Device:**
+4. **Changing PIN & Locking the Device:**
+   - **Change PIN:** **Settings → Change PIN** (verifies current PIN, then new PIN twice; preserves all pairings and chat history).
    - **Quick Lock:** Press and **hold `R` for 1.5 s** from any unlocked screen (`HOLD TO LOCK` progress bar).
    - **Menu / Auto-Lock:** **Settings → Lock Now**, or configure **Settings → Auto-Lock** (`5m` / `10m` / `15m` / `30m` / `Never`).
 
@@ -162,7 +163,7 @@ pio run -e chatter2 -t upload --upload-port COM17
 
 Connect at **`115200` baud** (`pio device monitor -b 115200 -p COM16`):
 - **While locked:** `help`, `pin <digits>`
-- **While unlocked:** `lock`, `settings`, `name <text>`, `beep on|off`, `beacon`, `peers`, `pair [4hex]`, `sas yes|no`, `send <text>`
+- **While unlocked:** `lock`, `changepin <old> <new>`, `settings`, `name <text>`, `beep on|off`, `beacon`, `peers`, `pair [4hex]`, `sas yes|no`, `send <text>`
 
 ---
 
